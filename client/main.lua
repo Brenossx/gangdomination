@@ -12,7 +12,6 @@ local reportedDead = {}
 local pedMeta = {}
 local aggroedZones = {}
 local myGangBoss = false
-local lastBodyguardPlayerVehicle = 0
 local medicalDead = false
 local medicalDeathType = 'none'
 local bodyguardRelationship = 'GD_BODYGUARD'
@@ -979,7 +978,9 @@ local function makePedFollowPlayer(ped)
     local meta = pedMeta[ped] or {}
     pedMeta[ped] = meta
     local group = GetPlayerGroup(PlayerId())
+    local playerPed = PlayerPedId()
 
+    SetPedAsGroupLeader(playerPed, group)
     SetBlockingOfNonTemporaryEvents(ped, false)
     SetPedCanRagdoll(ped, true)
     SetPedCanBeTargetted(ped, false)
@@ -1002,153 +1003,7 @@ local function makePedFollowPlayer(ped)
     SetGroupFormation(group, Config.Bodyguard.groupFormation or 0)
     SetGroupFormationSpacing(group, Config.Bodyguard.groupSpacing or 2.0, Config.Bodyguard.groupSpacing or 2.0, Config.Bodyguard.groupSpacing or 2.0)
 
-    meta.nextFollowAt = 0
-    meta.nextVehicleAt = 0
     meta.intent = 'native_group'
-end
-
-local function getFreePassengerSeat(vehicle, reservedSeats)
-    if not DoesEntityExist(vehicle) then
-        return nil
-    end
-
-    local seats = GetVehicleModelNumberOfSeats(GetEntityModel(vehicle))
-    for seat = 0, seats - 2 do
-        if IsVehicleSeatFree(vehicle, seat) and not (reservedSeats and reservedSeats[seat]) then
-            return seat
-        end
-    end
-
-    return nil
-end
-
-local function canBodyguardEnterVehicle(vehicle)
-    if not DoesEntityExist(vehicle) then
-        return false
-    end
-
-    if Config.Bodyguard.canEnterVehicle then
-        local ok, result = pcall(Config.Bodyguard.canEnterVehicle, vehicle)
-        if ok then
-            return result == true
-        end
-
-        debugLog('bodyguard vehicle lock check failed', result)
-    end
-
-    local lockStatus = GetVehicleDoorLockStatus(vehicle)
-    return Config.Bodyguard.allowLockedVehicles or lockStatus == 0 or lockStatus == 1
-end
-
-local function putBodyguardInVehicle(ped, vehicle, reservedSeats)
-    if not DoesEntityExist(ped) or not DoesEntityExist(vehicle) then
-        return false
-    end
-
-    if IsPedInAnyVehicle(ped, false) then
-        return GetVehiclePedIsIn(ped, false) == vehicle
-    end
-
-    if not canBodyguardEnterVehicle(vehicle) then
-        return false
-    end
-
-    local seat = getFreePassengerSeat(vehicle, reservedSeats)
-    if seat == nil then
-        return false
-    end
-
-    if reservedSeats then
-        reservedSeats[seat] = ped
-    end
-
-    local meta = pedMeta[ped] or {}
-    pedMeta[ped] = meta
-    meta.vehicleState = 'entering'
-    meta.vehicleEntity = vehicle
-    meta.vehicleSeat = seat
-    meta.leaveVehicleAt = nil
-
-    ClearPedTasks(ped)
-
-    if Config.Bodyguard.warpIntoVehicle then
-        TaskWarpPedIntoVehicle(ped, vehicle, seat)
-        meta.vehicleState = 'inside'
-        meta.vehicleSeat = seat
-        meta.vehicleEntity = vehicle
-        meta.leaveVehicleAt = nil
-        return true
-    end
-
-    TaskEnterVehicle(ped, vehicle, 8000, seat, 2.0, 1, 0)
-    meta.enteringVehicleUntil = GetGameTimer() + (Config.Bodyguard.enterVehicleGraceMs or 900)
-    meta.vehicleTaskStartedAt = GetGameTimer()
-    return true
-end
-
-local function taskBodyguardLeaveVehicle(ped, meta, vehicle, now)
-    if not DoesEntityExist(vehicle) then
-        return
-    end
-
-    if meta.leaveVehicleAt and now < meta.leaveVehicleAt then
-        return
-    end
-
-    meta.leaveVehicleAt = now + 500
-    meta.vehicleState = 'leaving'
-    meta.vehicleEntity = nil
-    meta.vehicleSeat = nil
-    meta.intent = 'leave_vehicle'
-    TaskLeaveVehicle(ped, vehicle, 0)
-end
-
-local function normalizeBodyguardVehicleState(ped, meta, pedVehicle, playerVehicle, now)
-    if pedVehicle ~= 0 then
-        meta.vehicleState = 'inside'
-        meta.vehicleEntity = pedVehicle
-        meta.enteringVehicleUntil = nil
-        return
-    end
-
-    if meta.vehicleState ~= 'entering' then
-        return
-    end
-
-    if not meta.enteringVehicleUntil then
-        meta.vehicleState = nil
-        meta.vehicleEntity = nil
-        meta.vehicleSeat = nil
-        meta.vehicleTaskStartedAt = nil
-        return
-    end
-
-    local graceExpired = meta.enteringVehicleUntil and now >= meta.enteringVehicleUntil
-    local stuckExpired = meta.vehicleTaskStartedAt and now >= meta.vehicleTaskStartedAt + (Config.Bodyguard.clearStuckVehicleTaskMs or 3500)
-    local wrongVehicle = playerVehicle ~= 0 and meta.vehicleEntity and meta.vehicleEntity ~= playerVehicle
-
-    if graceExpired or stuckExpired or wrongVehicle then
-        meta.vehicleState = nil
-        meta.vehicleEntity = nil
-        meta.vehicleSeat = nil
-        meta.enteringVehicleUntil = nil
-        meta.vehicleTaskStartedAt = nil
-        ClearPedSecondaryTask(ped)
-    end
-end
-
-local function reserveExistingVehicleSeats(vehicle, reservedSeats)
-    if not DoesEntityExist(vehicle) then
-        return
-    end
-
-    local seats = GetVehicleModelNumberOfSeats(GetEntityModel(vehicle))
-    for seat = 0, seats - 2 do
-        local occupant = GetPedInVehicleSeat(vehicle, seat)
-        if occupant and occupant ~= 0 then
-            reservedSeats[seat] = occupant
-        end
-    end
 end
 
 local function stopBodyguardFriendlyFire(ped)
@@ -1207,18 +1062,6 @@ local function nearestEnemyAmbientPed(coords, owner, ignoredPed, maxDistance)
 end
 
 local function commandBodyguards()
-    local playerPed = PlayerPedId()
-    local now = GetGameTimer()
-    local playerInVehicle = IsPedInAnyVehicle(playerPed, false)
-    local playerVehicle = playerInVehicle and GetVehiclePedIsIn(playerPed, false) or 0
-    local vehicleChanged = playerVehicle ~= lastBodyguardPlayerVehicle
-    local reservedVehicleSeats = {}
-    lastBodyguardPlayerVehicle = playerVehicle
-
-    if playerVehicle ~= 0 then
-        reserveExistingVehicleSeats(playerVehicle, reservedVehicleSeats)
-    end
-
     cleanupPedList(recruitedPeds)
 
     for _, ped in ipairs(recruitedPeds) do
@@ -1229,14 +1072,6 @@ local function commandBodyguards()
             meta.status = 'recruited'
             meta.owner = myGang or meta.owner
 
-            if vehicleChanged then
-                meta.nextVehicleAt = 0
-                meta.nextFollowAt = 0
-                meta.leaveVehicleAt = 0
-                meta.enteringVehicleUntil = nil
-                meta.vehicleTaskStartedAt = nil
-            end
-
             stopBodyguardFriendlyFire(ped)
             SetBlockingOfNonTemporaryEvents(ped, false)
             SetPedKeepTask(ped, true)
@@ -1245,68 +1080,7 @@ local function commandBodyguards()
             SetPedAsGroupMember(ped, GetPlayerGroup(PlayerId()))
             SetPedNeverLeavesGroup(ped, true)
 
-            local pedVehicle = IsPedInAnyVehicle(ped, false) and GetVehiclePedIsIn(ped, false) or 0
-            normalizeBodyguardVehicleState(ped, meta, pedVehicle, playerVehicle, now)
-
-            if playerVehicle ~= 0 and meta.vehicleState == 'entering' and meta.vehicleEntity == playerVehicle and meta.vehicleSeat ~= nil then
-                reservedVehicleSeats[meta.vehicleSeat] = ped
-            end
-
-            if playerInVehicle and playerVehicle ~= 0 then
-                if pedVehicle == playerVehicle then
-                    meta.vehicleState = 'inside'
-                    meta.vehicleEntity = playerVehicle
-                    meta.enteringVehicleUntil = nil
-                    meta.intent = 'vehicle_idle'
-                    goto continue
-                end
-
-                if pedVehicle ~= 0 and pedVehicle ~= playerVehicle then
-                    taskBodyguardLeaveVehicle(ped, meta, pedVehicle, now)
-                    goto continue
-                end
-
-                local distance = #(GetEntityCoords(ped) - GetEntityCoords(playerPed))
-
-                if meta.vehicleState == 'entering' and meta.vehicleEntity == playerVehicle and meta.enteringVehicleUntil and now < meta.enteringVehicleUntil then
-                    meta.intent = 'enter_vehicle_wait'
-                    goto continue
-                end
-
-                if distance >= (Config.Bodyguard.teleportDistance or 85.0) then
-                    SetEntityCoords(ped, GetEntityCoords(playerPed).x + math.random(-2, 2), GetEntityCoords(playerPed).y + math.random(-2, 2), GetEntityCoords(playerPed).z, false, false, false, false)
-                    distance = #(GetEntityCoords(ped) - GetEntityCoords(playerPed))
-                    meta.nextVehicleAt = 0
-                end
-
-                if distance <= (Config.Bodyguard.enterVehicleDistance or 12.0)
-                    and canBodyguardEnterVehicle(playerVehicle)
-                    and (not meta.nextVehicleAt or now >= meta.nextVehicleAt) then
-                    meta.nextVehicleAt = now + (Config.Bodyguard.vehicleEnterRetryMs or 2500)
-                    if putBodyguardInVehicle(ped, playerVehicle, reservedVehicleSeats) then
-                        meta.intent = 'enter_vehicle'
-                        goto continue
-                    end
-                end
-
-                meta.intent = 'native_group'
-                goto continue
-            end
-
-            if pedVehicle ~= 0 then
-                taskBodyguardLeaveVehicle(ped, meta, pedVehicle, now)
-                goto continue
-            end
-
-            local distance = #(GetEntityCoords(ped) - GetEntityCoords(playerPed))
-            if distance >= (Config.Bodyguard.teleportDistance or 85.0) then
-                SetEntityCoords(ped, GetEntityCoords(playerPed).x + math.random(-2, 2), GetEntityCoords(playerPed).y + math.random(-2, 2), GetEntityCoords(playerPed).z, false, false, false, false)
-                meta.nextFollowAt = 0
-            end
-
             meta.intent = 'native_group'
-
-            ::continue::
         end
     end
 end

@@ -44,19 +44,9 @@ Config.Blips = {
 
 Config.Bodyguard = {
     updateTickMs = 1000,
-    enterVehicleDistance = 18.0,
-    vehicleEnterRetryMs = 350,
-    enterVehicleGraceMs = 900,
-    leaveVehicleDelayMs = 0,
-    warpIntoVehicle = false,
     groupSeparationRange = 35.0,
     groupFormation = 0,
     groupSpacing = 2.0,
-    teleportDistance = 85.0,
-    clearStuckVehicleTaskMs = 3500,
-    allowLockedVehicles = false,
-    useTgiannHotwire = true,
-    unlockVehicleWhenPlayerHasKey = true,
     weapons = {
         'WEAPON_PISTOL',
         'WEAPON_COMBATPISTOL',
@@ -67,52 +57,6 @@ Config.Bodyguard = {
         'WEAPON_SAWNOFFSHOTGUN'
     }
 }
-
-Config.Bodyguard.canEnterVehicle = function(vehicle)
-    if not DoesEntityExist(vehicle) then
-        return false
-    end
-
-    if Config.Bodyguard.allowLockedVehicles then
-        return true
-    end
-
-    if Config.Bodyguard.useTgiannHotwire and GetResourceState('tgiann-hotwire') == 'started' then
-        local hasKey = false
-        local keyInIgnition = false
-        local plate = GetVehicleNumberPlateText(vehicle)
-
-        local okIgnition, ignitionResult = pcall(function()
-            return exports['tgiann-hotwire']:KeyInIgnition(vehicle)
-        end)
-        keyInIgnition = okIgnition and ignitionResult == true
-
-        local okVehicleKey, vehicleKeyResult = pcall(function()
-            return exports['tgiann-hotwire']:HaveKeyVehicle(vehicle)
-        end)
-        hasKey = okVehicleKey and vehicleKeyResult == true
-
-        if not hasKey and plate and plate ~= '' then
-            local okPlateKey, plateKeyResult = pcall(function()
-                return exports['tgiann-hotwire']:HaveKeyPlate(plate)
-            end)
-            hasKey = okPlateKey and plateKeyResult == true
-        end
-
-        if keyInIgnition or hasKey then
-            if Config.Bodyguard.unlockVehicleWhenPlayerHasKey then
-                pcall(function()
-                    exports['tgiann-hotwire']:ChangeLockStatus(1, vehicle)
-                end)
-            end
-
-            return true
-        end
-    end
-
-    local lockStatus = GetVehicleDoorLockStatus(vehicle)
-    return lockStatus == 0 or lockStatus == 1
-end
 
 Config.CombatAI = {
     repathMs = 5000,
