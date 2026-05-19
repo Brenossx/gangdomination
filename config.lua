@@ -130,11 +130,16 @@ Config.CombatAI = {
 }
 
 Config.Spawn = {
-    ambientMaxPerZone = 12,
-    ambientSpawnDistance = 130.0,
-    ambientDespawnDistance = 320.0,
-    ambientMinDistanceFromPlayer = 28.0,
-    ambientSpawnAttempts = 18,
+    ambientMinPerZone = 5,
+    ambientMaxPerZone = 14,
+    ambientPedsPer100m = 5,
+    ambientSpawnDistance = 300.0,
+    ambientDespawnDistance = 420.0,
+    ambientMinDistanceFromPlayer = 45.0,
+    ambientSpawnAttempts = 32,
+    ambientSpawnBatch = 3,
+    ambientAvoidVisibleSpawn = true,
+    ambientVisibleCheckRadius = 9.0,
     maxSpawnHeightDelta = 7.5,
     minDistanceFromRoad = 4.0,
     sidewalkSearchRadius = 14.0,

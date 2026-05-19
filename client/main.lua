@@ -4,6 +4,7 @@ local zoneBlips = {}
 local zoneBlipColors = {}
 local attackAbandonTimers = {}
 local ambientPeds = {}
+local ambientZoneTargets = {}
 local recruitedPeds = {}
 local wavePeds = {}
 local waveVehicles = {}
@@ -607,13 +608,38 @@ local function resolveGroundPoint(coords, zone)
     return groundCoords
 end
 
+local function ambientTargetForZone(zone)
+    local cached = ambientZoneTargets[zone.id]
+    if cached then
+        return cached
+    end
+
+    local minPeds = Config.Spawn.ambientMinPerZone or 4
+    local maxPeds = Config.Spawn.ambientMaxPerZone or 12
+    local per100m = Config.Spawn.ambientPedsPer100m or 5
+    local radius = zone.radius or 120.0
+    local base = math.floor(((radius / 100.0) * per100m) + 0.5)
+    local target = math.max(minPeds, math.min(maxPeds, base + math.random(-1, 2)))
+
+    ambientZoneTargets[zone.id] = target
+    return target
+end
+
+local function isAmbientSpawnHidden(coords)
+    if Config.Spawn.ambientAvoidVisibleSpawn == false then
+        return true
+    end
+
+    return not IsSphereVisible(coords.x, coords.y, coords.z, Config.Spawn.ambientVisibleCheckRadius or 9.0)
+end
+
 local function ambientPointAround(zone, minDistance, maxDistance)
     for _ = 1, Config.Spawn.ambientSpawnAttempts or 18 do
         local raw = randomPointAround(zone.coords, minDistance, maxDistance)
         local nodeFound, nodeCoords = GetSafeCoordForPed(raw.x, raw.y, raw.z, true, 16)
         local coords = nodeFound and nodeCoords or raw
         local resolved = resolveGroundPoint(coords, zone)
-        if resolved then
+        if resolved and isAmbientSpawnHidden(resolved) then
             return resolved
         end
     end
@@ -630,7 +656,7 @@ local function ambientGroupPointAround(zone, minDistance, maxDistance)
             for check = 1, 3 do
                 local angle = (math.pi * 2.0 / 3) * check
                 local point = resolveGroundPoint(vector3(center.x + math.cos(angle) * 1.8, center.y + math.sin(angle) * 1.8, center.z), zone)
-                if not point or #(point - center) > radius then
+                if not point or #(point - center) > radius or not isAmbientSpawnHidden(point) then
                     valid = false
                     break
                 end
@@ -829,6 +855,7 @@ local function cleanupAmbientZone(zoneId)
         end
     end
     ambientPeds[zoneId] = nil
+    ambientZoneTargets[zoneId] = nil
 end
 
 local function addAmbientPed(zoneId, owner, ped)
@@ -914,8 +941,13 @@ local function spawnAmbientForZone(zone)
         return
     end
 
-    while #ambientPeds[zone.id] < Config.Spawn.ambientMaxPerZone do
-        local remaining = Config.Spawn.ambientMaxPerZone - #ambientPeds[zone.id]
+    local targetCount = ambientTargetForZone(zone)
+    local spawnedThisTick = 0
+    local spawnBatch = Config.Spawn.ambientSpawnBatch or 3
+
+    while #ambientPeds[zone.id] < targetCount and spawnedThisTick < spawnBatch do
+        local beforeCount = #ambientPeds[zone.id]
+        local remaining = targetCount - beforeCount
         if remaining >= 2 and math.random(100) <= (Config.Spawn.conversationGroupChance or 70) then
             if not spawnAmbientGroup(zone, owner, remaining) then
                 return
@@ -925,6 +957,7 @@ local function spawnAmbientForZone(zone)
                 return
             end
         end
+        spawnedThisTick = spawnedThisTick + (#ambientPeds[zone.id] - beforeCount)
         Wait(60)
     end
 end
