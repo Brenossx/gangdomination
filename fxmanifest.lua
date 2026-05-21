@@ -2,9 +2,9 @@ fx_version 'cerulean'
 game 'gta5'
 lua54 'yes'
 
-author 'ZL'
-description 'Gang territory domination with living NPC zones, recruitment and wave attacks.'
-version '1.0.0'
+author 'Brenossx'
+description 'FiveM gang territory domination with ambient NPC zones, synchronized recruitment, attack waves, smart blips and persistent ownership.'
+version '1.1.0'
 
 dependencies {
     'ox_lib',

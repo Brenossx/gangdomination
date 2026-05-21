@@ -5,21 +5,35 @@ local zoneBlipColors = {}
 local attackAbandonTimers = {}
 local ambientPeds = {}
 local ambientZoneTargets = {}
+local ambientGroupCenters = {}
 local recruitedPeds = {}
+local pendingRecruitClaims = {}
+local recruitClaimsByNetId = {}
+local gangMemberZones = {}
+local gangMemberBlips = {}
+local gangMemberBlipPeds = {}
 local wavePeds = {}
 local waveVehicles = {}
+local ownedWavePeds = {}
+local ownedWaveVehicles = {}
+local waveMissingReported = {}
 local pedBlips = {}
 local reportedDead = {}
+local deadBodyCleanup = {}
 local pedMeta = {}
 local aggroedZones = {}
 local myGangBoss = false
-local lastBodyguardPlayerVehicle = 0
+local myCitizenId = nil
 local medicalDead = false
 local medicalDeathType = 'none'
 local bodyguardRelationship = 'GD_BODYGUARD'
 local recruitNearest
 local releaseRecruits
 local makeNpcsForgetPlayer
+local zoneIdForCoords
+local currentPlayerZoneId
+local isInvolvedGang
+local globalRecruitTargetRegistered = false
 
 local function setMedicalDeathState(isDead, deathType)
     local wasDead = medicalDead
@@ -117,6 +131,60 @@ local function loadModel(model)
     return hash
 end
 
+local function ensureNetworkedEntity(entity)
+    if not DoesEntityExist(entity) then
+        return nil
+    end
+
+    if not NetworkGetEntityIsNetworked(entity) then
+        NetworkRegisterEntityAsNetworked(entity)
+    end
+
+    local netId = NetworkGetNetworkIdFromEntity(entity)
+    if not netId or netId == 0 then
+        netId = NetworkGetNetworkIdFromEntity(entity)
+    end
+
+    if netId and netId ~= 0 then
+        SetNetworkIdExistsOnAllMachines(netId, true)
+        SetNetworkIdCanMigrate(netId, true)
+        return netId
+    end
+
+    return nil
+end
+
+local function waitForEntityNetId(entity, timeoutMs)
+    local timeout = GetGameTimer() + (timeoutMs or 1200)
+    local netId = ensureNetworkedEntity(entity)
+
+    while not netId and GetGameTimer() < timeout do
+        Wait(50)
+        netId = ensureNetworkedEntity(entity)
+    end
+
+    return netId
+end
+
+local function requestEntityControl(entity, timeoutMs)
+    if not DoesEntityExist(entity) then
+        return false
+    end
+
+    if NetworkHasControlOfEntity(entity) then
+        return true
+    end
+
+    local timeout = GetGameTimer() + (timeoutMs or 500)
+    NetworkRequestControlOfEntity(entity)
+    while not NetworkHasControlOfEntity(entity) and GetGameTimer() < timeout do
+        Wait(25)
+        NetworkRequestControlOfEntity(entity)
+    end
+
+    return NetworkHasControlOfEntity(entity)
+end
+
 local refreshBodyguardRelationships
 
 local function setupRelationships()
@@ -151,6 +219,10 @@ local function setGangPlayerHostility(gangName, hostile)
         return
     end
 
+    if myGang and gangName == myGang then
+        hostile = false
+    end
+
     local relation = hostile and 5 or 3
     local gangRel = joaat(gang.relationship)
     local playerRel = joaat(Config.Relationships.civilianGang)
@@ -161,7 +233,13 @@ end
 refreshBodyguardRelationships = function()
     local bodyguardRel = joaat(bodyguardRelationship)
     local civilianRel = joaat(Config.Relationships.civilianGang)
-    local playerRel = GetPedRelationshipGroupHash(PlayerPedId())
+    local playerPed = PlayerPedId()
+
+    if myGang and Config.Gangs[myGang] then
+        SetPedRelationshipGroupHash(playerPed, joaat(Config.Gangs[myGang].relationship))
+    end
+
+    local playerRel = GetPedRelationshipGroupHash(playerPed)
 
     SetRelationshipBetweenGroups(0, bodyguardRel, civilianRel)
     SetRelationshipBetweenGroups(0, civilianRel, bodyguardRel)
@@ -174,7 +252,31 @@ refreshBodyguardRelationships = function()
         local gangRel = joaat(gang.relationship)
         SetRelationshipBetweenGroups(relation, bodyguardRel, gangRel)
         SetRelationshipBetweenGroups(relation, gangRel, bodyguardRel)
+
+        if myGang then
+            local playerRelation = gangName == myGang and 0 or 5
+            SetRelationshipBetweenGroups(playerRelation, gangRel, playerRel)
+            SetRelationshipBetweenGroups(playerRelation, playerRel, gangRel)
+        end
     end
+end
+
+local randomFrom
+
+local function pickOutfitVariant(outfit)
+    if not outfit then
+        return nil
+    end
+
+    if type(outfit.variants) == 'table' and #outfit.variants > 0 then
+        return randomFrom(outfit.variants, outfit.variants[1])
+    end
+
+    if type(outfit.sets) == 'table' and #outfit.sets > 0 then
+        return randomFrom(outfit.sets, outfit.sets[1])
+    end
+
+    return outfit
 end
 
 local function applyOutfit(ped, gangName, model)
@@ -184,7 +286,7 @@ local function applyOutfit(ped, gangName, model)
     end
 
     local isFemale = model == 'mp_f_freemode_01' or GetEntityModel(ped) == joaat('mp_f_freemode_01')
-    local outfit = isFemale and gang.outfits.female or gang.outfits.male
+    local outfit = pickOutfitVariant(isFemale and gang.outfits.female or gang.outfits.male)
     if not outfit then
         return
     end
@@ -208,7 +310,7 @@ local function applyOutfit(ped, gangName, model)
     end
 end
 
-local function randomFrom(list, fallback)
+randomFrom = function(list, fallback)
     if type(list) ~= 'table' or #list == 0 then
         return fallback
     end
@@ -317,7 +419,7 @@ local function sameCombatSide(ped, otherPed)
     end
 
     if meta.status == 'recruited' and otherMeta.status == 'recruited' then
-        return true
+        return meta.owner ~= nil and meta.owner == otherMeta.owner
     end
 
     if meta.status == 'recruited' then
@@ -456,12 +558,16 @@ end
 local function forceCombatPed(ped, target)
     local meta = pedMeta[ped] or {}
     pedMeta[ped] = meta
-    if meta.status == 'recruited' and target == PlayerPedId() then
+    if target == PlayerPedId() and ((meta.status == 'recruited') or (myGang and meta.owner == myGang)) then
         ClearPedTasks(ped)
         ClearEntityLastDamageEntity(ped)
         ClearEntityLastDamageEntity(target)
         SetPedAsEnemy(ped, false)
-        SetPedRelationshipGroupHash(ped, joaat(bodyguardRelationship))
+        if meta.status == 'recruited' then
+            SetPedRelationshipGroupHash(ped, joaat(bodyguardRelationship))
+        elseif meta.owner and Config.Gangs[meta.owner] then
+            SetPedRelationshipGroupHash(ped, joaat(Config.Gangs[meta.owner].relationship))
+        end
         return
     end
 
@@ -516,6 +622,41 @@ local function randomOverlay(ped, overlayId, styles, chance, colorType)
     end
 end
 
+local function randomRange(configValue, fallbackMin, fallbackMax)
+    if type(configValue) == 'table' then
+        return randomFloat(configValue[1] or fallbackMin, configValue[2] or fallbackMax)
+    end
+
+    return randomFloat(fallbackMin, fallbackMax)
+end
+
+local function applyRandomDecoration(ped, isFemale)
+    if math.random(100) > (Config.Appearance.tattooChance or 0) then
+        return
+    end
+
+    local list = isFemale and Config.Appearance.tattoos and Config.Appearance.tattoos.female
+        or Config.Appearance.tattoos and Config.Appearance.tattoos.male
+    if type(list) ~= 'table' or #list == 0 then
+        return
+    end
+
+    local maxTattoos = math.min(Config.Appearance.maxTattoos or 1, #list)
+    local amount = math.random(1, math.max(1, maxTattoos))
+    local used = {}
+
+    for _ = 1, amount do
+        local tattoo = randomFrom(list, nil)
+        if tattoo and tattoo.collection and tattoo.overlay then
+            local key = tattoo.collection .. ':' .. tattoo.overlay
+            if not used[key] then
+                AddPedDecorationFromHashes(ped, joaat(tattoo.collection), joaat(tattoo.overlay))
+                used[key] = true
+            end
+        end
+    end
+end
+
 local function applyFreemodeAppearance(ped, model)
     if not Config.Appearance.enabled then
         return
@@ -528,27 +669,46 @@ local function applyFreemodeAppearance(ped, model)
     local skinMax = Config.Appearance.skinToneRange[2] or 11
     local skin1 = math.random(skinMin, skinMax)
     local skin2 = math.random(skinMin, skinMax)
-    local shapeMix = randomFloat(0.25, 0.75)
-    local skinMix = randomFloat(0.15, 0.85)
+    local shapeMix = randomRange(Config.Appearance.faceShapeMix, 0.25, 0.75)
+    local skinMix = randomRange(Config.Appearance.faceSkinMix, 0.15, 0.85)
 
+    ClearPedDecorations(ped)
     SetPedHeadBlendData(ped, parent1, parent2, 0, skin1, skin2, 0, shapeMix, skinMix, 0.0, false)
 
     local hair = isFemale and randomFrom(Config.Appearance.femaleHair, 0) or randomFrom(Config.Appearance.maleHair, 0)
-    SetPedComponentVariation(ped, 2, hair, 0, 0)
+    local hairTexture = randomFrom(Config.Appearance.hairTextures, 0)
+    SetPedComponentVariation(ped, 2, hair, hairTexture, 0)
 
-    local hairColor = randomFrom(Config.Appearance.hairColors, 0)
-    local highlightColor = randomFrom(Config.Appearance.hairColors, hairColor)
+    local hairPalette = Config.Appearance.naturalHairColors
+    if math.random(100) <= (Config.Appearance.dyedHairChance or 0) then
+        hairPalette = Config.Appearance.hairColors
+    end
+
+    local hairColor = randomFrom(hairPalette, 0)
+    local highlightColor = randomFrom(hairPalette, hairColor)
     SetPedHairColor(ped, hairColor, highlightColor)
     SetPedEyeColor(ped, randomFrom(Config.Appearance.eyeColors, 0))
 
     for feature = 0, 19 do
-        SetPedFaceFeature(ped, feature, randomFloat(-0.65, 0.65))
+        local minFeature = Config.Appearance.faceFeatureRange[1] or -0.65
+        local maxFeature = Config.Appearance.faceFeatureRange[2] or 0.65
+        local value = randomFloat(minFeature, maxFeature)
+        if math.random(100) > (Config.Appearance.strongFeatureChance or 25) then
+            value = value * 0.65
+        end
+        SetPedFaceFeature(ped, feature, value)
     end
+
+    randomOverlay(ped, 2, Config.Appearance.eyebrowStyles, Config.Appearance.eyebrowChance, 1)
+    randomOverlay(ped, 7, { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 }, Config.Appearance.sunDamageChance, nil)
+    randomOverlay(ped, 9, { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 }, Config.Appearance.moleChance, nil)
+    randomOverlay(ped, 11, { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 }, Config.Appearance.bodyBlemishChance, nil)
 
     if isFemale then
         SetPedHeadOverlay(ped, 1, 255, 0.0)
         randomOverlay(ped, 0, { 0, 1, 2, 3, 4, 5, 7, 9 }, Config.Appearance.blemishChance, nil)
         randomOverlay(ped, 6, { 0, 1, 2, 3, 4, 5, 6, 7 }, Config.Appearance.complexionChance, nil)
+        randomOverlay(ped, 5, { 0, 1, 2, 3, 4, 5, 6, 7 }, Config.Appearance.blushChance, 2)
         randomOverlay(ped, 4, { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 }, Config.Appearance.makeupChance, 2)
         randomOverlay(ped, 8, { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 }, Config.Appearance.lipstickChance, 2)
     else
@@ -556,7 +716,10 @@ local function applyFreemodeAppearance(ped, model)
         randomOverlay(ped, 0, { 0, 1, 2, 3, 4, 5, 7, 9 }, Config.Appearance.blemishChance, nil)
         randomOverlay(ped, 3, { 0, 1, 2, 3, 4, 5 }, Config.Appearance.ageingChance, nil)
         randomOverlay(ped, 6, { 0, 1, 2, 3, 4, 5, 6, 7 }, Config.Appearance.complexionChance, nil)
+        randomOverlay(ped, 10, Config.Appearance.chestHairStyles, Config.Appearance.chestHairChance, 1)
     end
+
+    applyRandomDecoration(ped, isFemale)
 end
 
 local function configureGangPed(ped, gangName, model, ambient)
@@ -590,6 +753,19 @@ local function closestRoadDistance(coords)
     return #(coords - roadCoords)
 end
 
+local function isBadSpawnSurface(coords, zone)
+    if #(coords - zone.coords) > zone.radius then
+        return true
+    end
+
+    local waterFound, waterZ = GetWaterHeight(coords.x, coords.y, coords.z + 1.5)
+    if waterFound and math.abs((waterZ or coords.z) - coords.z) <= 1.5 then
+        return true
+    end
+
+    return false
+end
+
 local function resolveGroundPoint(coords, zone)
     local found, groundZ = GetGroundZFor_3dCoord(coords.x, coords.y, coords.z + 80.0, false)
     if not found then
@@ -601,11 +777,51 @@ local function resolveGroundPoint(coords, zone)
     end
 
     local groundCoords = vector3(coords.x, coords.y, groundZ)
-    if closestRoadDistance(groundCoords) < (Config.Spawn.minDistanceFromRoad or 4.0) then
+    if isBadSpawnSurface(groundCoords, zone) then
+        return nil
+    end
+
+    local minRoadDistance = Config.Spawn.minDistanceFromRoad or 0.0
+    if minRoadDistance > 0.0 and Config.Spawn.allowRoadFallback ~= true and closestRoadDistance(groundCoords) < minRoadDistance then
         return nil
     end
 
     return groundCoords
+end
+
+local function safePedPointAround(zone, minDistance, maxDistance)
+    local raw = randomPointAround(zone.coords, minDistance, maxDistance)
+
+    if Config.Spawn.preferSidewalkSpawn ~= false then
+        local nodeFound, nodeCoords = GetSafeCoordForPed(raw.x, raw.y, raw.z, true, 16)
+        if nodeFound then
+            local resolved = resolveGroundPoint(nodeCoords, zone)
+            if resolved then
+                return resolved
+            end
+        end
+    end
+
+    return resolveGroundPoint(raw, zone)
+end
+
+local isAmbientSpawnHidden
+
+local function manualSpawnPointForZone(zone)
+    if Config.Spawn.useZoneSpawnPoints == false or type(zone.spawnPoints) ~= 'table' or #zone.spawnPoints == 0 then
+        return nil, nil
+    end
+
+    for _ = 1, math.min(#zone.spawnPoints, Config.Spawn.ambientSpawnAttempts or 18) do
+        local point = zone.spawnPoints[math.random(#zone.spawnPoints)]
+        local coords = vector3(point.x, point.y, point.z)
+        local resolved = resolveGroundPoint(coords, zone)
+        if resolved and isAmbientSpawnHidden(resolved) then
+            return resolved, point.w
+        end
+    end
+
+    return nil, nil
 end
 
 local function ambientTargetForZone(zone)
@@ -625,7 +841,7 @@ local function ambientTargetForZone(zone)
     return target
 end
 
-local function isAmbientSpawnHidden(coords)
+isAmbientSpawnHidden = function(coords)
     if Config.Spawn.ambientAvoidVisibleSpawn == false then
         return true
     end
@@ -634,12 +850,30 @@ local function isAmbientSpawnHidden(coords)
 end
 
 local function ambientPointAround(zone, minDistance, maxDistance)
+    local manualCoords = manualSpawnPointForZone(zone)
+    if manualCoords then
+        return manualCoords
+    end
+
     for _ = 1, Config.Spawn.ambientSpawnAttempts or 18 do
-        local raw = randomPointAround(zone.coords, minDistance, maxDistance)
-        local nodeFound, nodeCoords = GetSafeCoordForPed(raw.x, raw.y, raw.z, true, 16)
-        local coords = nodeFound and nodeCoords or raw
-        local resolved = resolveGroundPoint(coords, zone)
+        local resolved = safePedPointAround(zone, minDistance, maxDistance)
         if resolved and isAmbientSpawnHidden(resolved) then
+            return resolved
+        end
+    end
+
+    if Config.Spawn.ambientAllowVisibleFallback ~= false then
+        for _ = 1, math.max(6, math.floor((Config.Spawn.ambientSpawnAttempts or 18) / 2)) do
+            local resolved = safePedPointAround(zone, minDistance, maxDistance)
+            if resolved then
+                return resolved
+            end
+        end
+    end
+
+    for _ = 1, math.max(8, math.floor((Config.Spawn.ambientSpawnAttempts or 18) / 2)) do
+        local resolved = resolveGroundPoint(randomPointAround(zone.coords, minDistance, maxDistance), zone)
+        if resolved then
             return resolved
         end
     end
@@ -647,25 +881,94 @@ local function ambientPointAround(zone, minDistance, maxDistance)
     return nil
 end
 
+local function isGroupCenterTooClose(zoneId, coords)
+    local centers = ambientGroupCenters[zoneId]
+    if not centers then
+        return false
+    end
+
+    local minDistance = Config.Spawn.groupCenterMinDistance or 35.0
+    for _, center in ipairs(centers) do
+        if #(coords - center) < minDistance then
+            return true
+        end
+    end
+
+    return false
+end
+
+local function rememberGroupCenter(zoneId, coords)
+    ambientGroupCenters[zoneId] = ambientGroupCenters[zoneId] or {}
+    local centers = ambientGroupCenters[zoneId]
+    centers[#centers + 1] = coords
+
+    local maxCenters = math.max(4, math.floor((Config.Spawn.ambientMaxPerZone or 20) / 2))
+    while #centers > maxCenters do
+        table.remove(centers, 1)
+    end
+end
+
+local function isPointTooCloseToGroupMember(coords, usedPoints)
+    local minDistance = Config.Spawn.groupMemberMinDistance or 1.35
+    for _, point in ipairs(usedPoints) do
+        if #(coords - point) < minDistance then
+            return true
+        end
+    end
+
+    return false
+end
+
+local function groupMemberPointAround(center, zone, angle, usedPoints)
+    local spacing = Config.Spawn.groupMemberSpacing or 1.8
+    local radius = Config.Spawn.sidewalkSearchRadius or 14.0
+
+    for attempt = 1, 6 do
+        local attemptAngle = angle + ((attempt - 1) * 0.38)
+        local attemptSpacing = spacing + ((attempt - 1) * 0.35)
+        local rawPoint = vector3(
+            center.x + math.cos(attemptAngle) * attemptSpacing,
+            center.y + math.sin(attemptAngle) * attemptSpacing,
+            center.z
+        )
+        local nodeFound, nodeCoords = GetSafeCoordForPed(rawPoint.x, rawPoint.y, rawPoint.z, true, 16)
+        local point = resolveGroundPoint(nodeFound and nodeCoords or rawPoint, zone)
+
+        if point and #(point - center) <= radius and not isPointTooCloseToGroupMember(point, usedPoints) then
+            return point
+        end
+    end
+
+    return nil
+end
+
 local function ambientGroupPointAround(zone, minDistance, maxDistance)
+    local fallbackCenter = nil
+
     for _ = 1, Config.Spawn.ambientSpawnAttempts or 18 do
         local center = ambientPointAround(zone, minDistance, maxDistance)
-        if center then
+        if center and not isGroupCenterTooClose(zone.id, center) then
+            fallbackCenter = fallbackCenter or center
             local valid = true
-            local radius = Config.Spawn.sidewalkSearchRadius or 14.0
+            local usedPoints = {}
             for check = 1, 3 do
                 local angle = (math.pi * 2.0 / 3) * check
-                local point = resolveGroundPoint(vector3(center.x + math.cos(angle) * 1.8, center.y + math.sin(angle) * 1.8, center.z), zone)
-                if not point or #(point - center) > radius or not isAmbientSpawnHidden(point) then
+                local point = groupMemberPointAround(center, zone, angle, usedPoints)
+                if not point or not isAmbientSpawnHidden(point) then
                     valid = false
                     break
                 end
+                usedPoints[#usedPoints + 1] = point
             end
 
             if valid then
                 return center
             end
         end
+    end
+
+    if fallbackCenter and not isGroupCenterTooClose(zone.id, fallbackCenter) then
+        return fallbackCenter
     end
 
     return nil
@@ -685,6 +988,7 @@ local function createGangPed(gangName, coords, heading, ambient)
 
     local ped = CreatePed(4, hash, coords.x, coords.y, coords.z, heading or math.random(0, 359) + 0.0, true, true)
     configureGangPed(ped, gangName, model, ambient)
+    ensureNetworkedEntity(ped)
     SetModelAsNoLongerNeeded(hash)
     return ped
 end
@@ -707,6 +1011,51 @@ local function removePedBlip(ped)
     pedBlips[ped] = nil
 end
 
+local function cleanupDeadPedBlips()
+    for ped in pairs(pedBlips) do
+        if not DoesEntityExist(ped) or IsPedDeadOrDying(ped, true) then
+            removePedBlip(ped)
+        end
+    end
+end
+
+local function setGangNpcState(ped, owner, status, zoneId)
+    if not DoesEntityExist(ped) then
+        return
+    end
+
+    local entityState = Entity(ped).state
+    pcall(function()
+        entityState:set('gdGangNpcOwner', owner, true)
+        entityState:set('gdGangNpcStatus', status, true)
+        entityState:set('gdGangNpcZoneId', zoneId, true)
+    end)
+end
+
+local function getGangNpcMeta(ped)
+    local meta = pedMeta[ped]
+    if meta then
+        return meta
+    end
+
+    if not DoesEntityExist(ped) then
+        return nil
+    end
+
+    local entityState = Entity(ped).state
+    local owner = entityState.gdGangNpcOwner
+    local status = entityState.gdGangNpcStatus
+    if owner and status then
+        return {
+            owner = owner,
+            status = status,
+            zoneId = entityState.gdGangNpcZoneId
+        }
+    end
+
+    return nil
+end
+
 local function addEnemyBlip(ped)
     if pedBlips[ped] or not DoesEntityExist(ped) then
         return
@@ -723,8 +1072,241 @@ local function addEnemyBlip(ped)
     pedBlips[ped] = blip
 end
 
+local function addWaveBlip(ped, owner)
+    if pedBlips[ped] or not DoesEntityExist(ped) then
+        return
+    end
+
+    if owner ~= myGang then
+        addEnemyBlip(ped)
+        return
+    end
+
+    local blip = AddBlipForEntity(ped)
+    SetBlipSprite(blip, Config.Blips.gangMemberSprite or 1)
+    SetBlipColour(blip, Config.Blips.gangMemberColor or 3)
+    SetBlipScale(blip, Config.Blips.enemyScale or 0.55)
+    SetBlipAsShortRange(blip, false)
+    BeginTextCommandSetBlipName('STRING')
+    AddTextComponentString('Amigo')
+    EndTextCommandSetBlipName(blip)
+    pedBlips[ped] = blip
+end
+
+local function shouldShowWavePedBlip(ped, meta)
+    if not meta or meta.status ~= 'wave' or not meta.zoneId or not DoesEntityExist(ped) or IsPedDeadOrDying(ped, true) then
+        return false
+    end
+
+    local attack = state.attacks and state.attacks[meta.zoneId]
+    local zone = getZoneConfig(meta.zoneId)
+    return attack ~= nil
+        and zone ~= nil
+        and isInvolvedGang(attack.attacker, attack.defender)
+        and #(GetEntityCoords(ped) - zone.coords) <= zone.radius
+end
+
+local function refreshWavePedBlip(ped, meta)
+    if shouldShowWavePedBlip(ped, meta) then
+        if not pedBlips[ped] then
+            addWaveBlip(ped, meta.owner)
+        end
+    else
+        removePedBlip(ped)
+    end
+end
+
+local function refreshRecruitedPedBlips()
+    local currentZone = currentPlayerZoneId()
+
+    local seen = {}
+    local candidates = {}
+
+    for _, ped in ipairs(GetGamePool('CPed')) do
+        candidates[#candidates + 1] = ped
+    end
+
+    for _, ped in ipairs(recruitedPeds) do
+        candidates[#candidates + 1] = ped
+    end
+
+    for _, ped in ipairs(candidates) do
+        if not seen[ped] then
+            seen[ped] = true
+
+            local meta = pedMeta[ped]
+            if not meta or meta.status ~= 'recruited' then
+                meta = getGangNpcMeta(ped)
+            end
+
+            local sameZone = currentZone
+                and myGang
+                and meta
+                and meta.status == 'recruited'
+                and meta.owner == myGang
+                and DoesEntityExist(ped)
+                and not IsPedDeadOrDying(ped, true)
+                and zoneIdForCoords(GetEntityCoords(ped)) == currentZone
+
+            if sameZone then
+                if not pedBlips[ped] then
+                    addWaveBlip(ped, myGang)
+                end
+            elseif meta and meta.status == 'recruited' then
+                removePedBlip(ped)
+            end
+        end
+    end
+end
+
+local function refreshNpcBlip(ped)
+    if not DoesEntityExist(ped) then
+        return
+    end
+
+    local meta = getGangNpcMeta(ped)
+    if not meta or not meta.owner then
+        return
+    end
+
+    if meta.status == 'wave' then
+        refreshWavePedBlip(ped, meta)
+        return
+    end
+
+    removePedBlip(ped)
+    addWaveBlip(ped, meta.owner)
+end
+
+local function refreshTrackedNpcBlips()
+    local blippedPeds = {}
+    for ped in pairs(pedBlips) do
+        blippedPeds[#blippedPeds + 1] = ped
+    end
+
+    for _, ped in ipairs(blippedPeds) do
+        refreshNpcBlip(ped)
+    end
+
+    for _, ped in ipairs(wavePeds) do
+        refreshNpcBlip(ped)
+    end
+end
+
+local function removeGangMemberBlip(serverId)
+    local blip = gangMemberBlips[serverId]
+    if blip and DoesBlipExist(blip) then
+        RemoveBlip(blip)
+    end
+    gangMemberBlips[serverId] = nil
+    gangMemberBlipPeds[serverId] = nil
+end
+
+local function cleanupGangMemberBlips()
+    for serverId in pairs(gangMemberBlips) do
+        removeGangMemberBlip(serverId)
+    end
+end
+
+local function addGangMemberBlip(serverId, ped)
+    if gangMemberBlips[serverId] or not DoesEntityExist(ped) then
+        return
+    end
+
+    local blip = AddBlipForEntity(ped)
+    SetBlipSprite(blip, Config.Blips.gangMemberSprite or 1)
+    SetBlipColour(blip, Config.Blips.gangMemberColor or 3)
+    SetBlipScale(blip, Config.Blips.gangMemberScale or 0.68)
+    SetBlipAsShortRange(blip, false)
+    ShowHeadingIndicatorOnBlip(blip, true)
+    BeginTextCommandSetBlipName('STRING')
+    AddTextComponentString('Amigo')
+    EndTextCommandSetBlipName(blip)
+    gangMemberBlips[serverId] = blip
+    gangMemberBlipPeds[serverId] = ped
+end
+
+local function getRecruitClaim(ped)
+    if not DoesEntityExist(ped) then
+        return nil, nil
+    end
+
+    local netId = NetworkGetNetworkIdFromEntity(ped)
+    local cachedClaim = netId and recruitClaimsByNetId[netId]
+    if cachedClaim then
+        return cachedClaim.citizenId, cachedClaim.serverId
+    end
+
+    local entityState = Entity(ped).state
+    return entityState.gdRecruitOwner, entityState.gdRecruitOwnerServer
+end
+
+local function getRecruitOwnerCitizenId(ped, meta)
+    if meta and meta.recruitOwnerCitizenId then
+        return meta.recruitOwnerCitizenId
+    end
+
+    return getRecruitClaim(ped)
+end
+
+local function setLocalRecruitClaim(netId, claim)
+    netId = tonumber(netId)
+    if not netId then
+        return
+    end
+
+    recruitClaimsByNetId[netId] = claim
+end
+
+local function isClaimedByOtherRecruiter(ped)
+    local ownerCitizenId = getRecruitClaim(ped)
+    return ownerCitizenId ~= nil and ownerCitizenId ~= myCitizenId
+end
+
+local function canRecruitPed(entity)
+    local meta = getGangNpcMeta(entity)
+    return myGang ~= nil
+        and meta ~= nil
+        and meta.owner == myGang
+        and meta.status == 'ambient'
+        and DoesEntityExist(entity)
+        and not IsPedDeadOrDying(entity, true)
+        and not isClaimedByOtherRecruiter(entity)
+        and #recruitedPeds < Config.RecruitLimit
+end
+
+local function registerGlobalRecruitTarget()
+    if globalRecruitTargetRegistered or not hasOxTarget() then
+        return
+    end
+
+    local ok = pcall(function()
+        exports.ox_target:addGlobalPed({
+        {
+            name = 'gangdomination_recruit_global',
+            icon = Config.Target.recruitIcon,
+            label = 'Recrutar',
+            distance = Config.Target.distance,
+            canInteract = canRecruitPed,
+            onSelect = function(data)
+                if recruitNearest then
+                    recruitNearest(data.entity)
+                end
+            end
+        }
+        })
+    end)
+
+    globalRecruitTargetRegistered = ok == true
+end
+
 local function setAmbientTarget(ped)
     if not hasOxTarget() then
+        return
+    end
+
+    registerGlobalRecruitTarget()
+    if globalRecruitTargetRegistered then
         return
     end
 
@@ -734,15 +1316,7 @@ local function setAmbientTarget(ped)
             icon = Config.Target.recruitIcon,
             label = 'Recrutar',
             distance = Config.Target.distance,
-            canInteract = function(entity)
-                local meta = pedMeta[entity]
-                return myGang ~= nil
-                    and meta ~= nil
-                    and meta.owner == myGang
-                    and meta.status == 'ambient'
-                    and not IsPedDeadOrDying(entity, true)
-                    and #recruitedPeds < Config.RecruitLimit
-            end,
+            canInteract = canRecruitPed,
             onSelect = function(data)
                 if recruitNearest then
                     recruitNearest(data.entity)
@@ -769,6 +1343,7 @@ local function setRecruitedTarget(ped)
                     and meta ~= nil
                     and meta.owner == myGang
                     and meta.status == 'recruited'
+                    and meta.recruitOwnerCitizenId == myCitizenId
                     and not IsPedDeadOrDying(entity, true)
             end,
             onSelect = function()
@@ -840,6 +1415,29 @@ local function cleanupPedList(list)
     end
 end
 
+local function scheduleDeadBodyCleanup(ped)
+    if DoesEntityExist(ped) and IsPedDeadOrDying(ped, true) and not deadBodyCleanup[ped] then
+        deadBodyCleanup[ped] = GetGameTimer() + (Config.DeadBodyCleanupMs or 600000)
+    end
+end
+
+local function cleanupDueDeadBodies()
+    local now = GetGameTimer()
+
+    for ped, cleanupAt in pairs(deadBodyCleanup) do
+        if not DoesEntityExist(ped) then
+            deadBodyCleanup[ped] = nil
+        elseif now >= cleanupAt then
+            removeTargetFromPed(ped)
+            removePedBlip(ped)
+            pedMeta[ped] = nil
+            reportedDead[ped] = nil
+            DeleteEntity(ped)
+            deadBodyCleanup[ped] = nil
+        end
+    end
+end
+
 local function cleanupAmbientZone(zoneId)
     local list = ambientPeds[zoneId]
     if not list then
@@ -851,16 +1449,20 @@ local function cleanupAmbientZone(zoneId)
             removeTargetFromPed(ped)
             removePedBlip(ped)
             pedMeta[ped] = nil
+            reportedDead[ped] = nil
+            deadBodyCleanup[ped] = nil
             DeleteEntity(ped)
         end
     end
     ambientPeds[zoneId] = nil
     ambientZoneTargets[zoneId] = nil
+    ambientGroupCenters[zoneId] = nil
 end
 
 local function addAmbientPed(zoneId, owner, ped)
     ambientPeds[zoneId][#ambientPeds[zoneId] + 1] = ped
     pedMeta[ped] = { zoneId = zoneId, owner = owner, status = 'ambient' }
+    setGangNpcState(ped, owner, 'ambient', zoneId)
     reportedDead[ped] = { zoneId = zoneId, owner = owner, type = 'ambient' }
     setAmbientTarget(ped)
 end
@@ -874,20 +1476,35 @@ local function spawnAmbientGroup(zone, owner, remaining)
     end
 
     local groupPeds = {}
+    local usedPoints = {}
 
     for i = 1, groupSize do
         local angle = (math.pi * 2.0 / groupSize) * i
-        local coords = resolveGroundPoint(vector3(center.x + math.cos(angle) * 1.8, center.y + math.sin(angle) * 1.8, center.z), zone)
-        if not coords then
-            coords = center
-        end
-        local heading = GetHeadingFromVector_2d(center.x - coords.x, center.y - coords.y)
-        local ped = createGangPed(owner, coords, heading, true)
-        if ped then
-            addAmbientPed(zone.id, owner, ped)
-            groupPeds[#groupPeds + 1] = ped
+        local coords = groupMemberPointAround(center, zone, angle, usedPoints)
+        if coords then
+            usedPoints[#usedPoints + 1] = coords
+            local heading = GetHeadingFromVector_2d(center.x - coords.x, center.y - coords.y)
+            local ped = createGangPed(owner, coords, heading, true)
+            if ped then
+                SetEntityHeading(ped, heading)
+                addAmbientPed(zone.id, owner, ped)
+                groupPeds[#groupPeds + 1] = ped
+            end
         end
         Wait(50)
+    end
+
+    if #groupPeds < 2 then
+        for _, ped in ipairs(groupPeds) do
+            if DoesEntityExist(ped) then
+                removeTargetFromPed(ped)
+                pedMeta[ped] = nil
+                reportedDead[ped] = nil
+                DeleteEntity(ped)
+            end
+        end
+        cleanupPedList(ambientPeds[zone.id])
+        return false
     end
 
     for _, ped in ipairs(groupPeds) do
@@ -897,7 +1514,8 @@ local function spawnAmbientGroup(zone, owner, remaining)
         end
     end
 
-    return #groupPeds > 0
+    rememberGroupCenter(zone.id, center)
+    return true
 end
 
 local function spawnAmbientWalker(zone, owner)
@@ -912,6 +1530,25 @@ local function spawnAmbientWalker(zone, owner)
     end
 
     TaskWanderStandard(ped, 10.0, 10)
+    addAmbientPed(zone.id, owner, ped)
+    return true
+end
+
+local function spawnAmbientSentinel(zone, owner)
+    local minRadius = zone.radius * (Config.Spawn.sentinelMinZoneRadius or 0.35)
+    local maxRadius = zone.radius * (Config.Spawn.sentinelMaxZoneRadius or 0.9)
+    local coords = ambientPointAround(zone, math.max(Config.Spawn.ambientMinDistanceFromPlayer, minRadius), maxRadius)
+    if not coords then
+        return spawnAmbientWalker(zone, owner)
+    end
+
+    local ped = createGangPed(owner, coords, nil, true)
+    if not ped then
+        return false
+    end
+
+    local wanderRadius = math.min(zone.radius * 0.85, Config.Spawn.sentinelWanderRadius or 90.0)
+    TaskWanderInArea(ped, zone.coords.x, zone.coords.y, zone.coords.z, wanderRadius, 2.0, 10.0)
     addAmbientPed(zone.id, owner, ped)
     return true
 end
@@ -950,6 +1587,12 @@ local function spawnAmbientForZone(zone)
         local remaining = targetCount - beforeCount
         if remaining >= 2 and math.random(100) <= (Config.Spawn.conversationGroupChance or 70) then
             if not spawnAmbientGroup(zone, owner, remaining) then
+                if not spawnAmbientWalker(zone, owner) then
+                    return
+                end
+            end
+        elseif math.random(100) <= (Config.Spawn.sentinelChance or 35) then
+            if not spawnAmbientSentinel(zone, owner) then
                 return
             end
         else
@@ -964,6 +1607,61 @@ end
 
 local function isPlayerInZone(zone)
     return #(GetEntityCoords(PlayerPedId()) - zone.coords) <= zone.radius
+end
+
+zoneIdForCoords = function(coords)
+    for _, zone in ipairs(Config.Zones) do
+        if #(coords - zone.coords) <= zone.radius then
+            return zone.id
+        end
+    end
+
+    return nil
+end
+
+currentPlayerZoneId = function()
+    return zoneIdForCoords(GetEntityCoords(PlayerPedId()))
+end
+
+local function updateGangMemberBlips()
+    local currentZone = currentPlayerZoneId()
+    local myServerId = GetPlayerServerId(PlayerId())
+
+    for serverId, info in pairs(gangMemberZones) do
+        if serverId == myServerId or not currentZone or not myGang or info.gang ~= myGang or info.zoneId ~= currentZone then
+            removeGangMemberBlip(serverId)
+        else
+            local player = GetPlayerFromServerId(serverId)
+            if player == -1 then
+                removeGangMemberBlip(serverId)
+            else
+                local ped = GetPlayerPed(player)
+                if DoesEntityExist(ped) and not IsPedDeadOrDying(ped, true) then
+                    if gangMemberBlipPeds[serverId] and gangMemberBlipPeds[serverId] ~= ped then
+                        removeGangMemberBlip(serverId)
+                    end
+                    addGangMemberBlip(serverId, ped)
+                else
+                    removeGangMemberBlip(serverId)
+                end
+            end
+        end
+    end
+
+    refreshRecruitedPedBlips()
+end
+
+local function shouldShowZoneEvent(zoneId, gangName, otherGang)
+    if not myGang or (myGang ~= gangName and myGang ~= otherGang) then
+        return false
+    end
+
+    local zone = getZoneConfig(zoneId)
+    return zone ~= nil and isPlayerInZone(zone)
+end
+
+isInvolvedGang = function(gangName, otherGang)
+    return myGang ~= nil and (myGang == gangName or myGang == otherGang)
 end
 
 local function isPlayerDown()
@@ -987,7 +1685,7 @@ local function nearestRecruitablePed()
             for _, ped in ipairs(list) do
                 if DoesEntityExist(ped) and not IsPedDeadOrDying(ped, true) then
                     local distance = #(playerCoords - GetEntityCoords(ped))
-                    if distance < bestDistance then
+                    if distance < bestDistance and not isClaimedByOtherRecruiter(ped) then
                         bestPed = ped
                         bestDistance = distance
                     end
@@ -1000,18 +1698,18 @@ local function nearestRecruitablePed()
 end
 
 local function isRecruitablePed(ped)
-    local meta = pedMeta[ped]
+    local meta = getGangNpcMeta(ped)
     return meta
         and meta.owner == myGang
         and meta.status == 'ambient'
         and DoesEntityExist(ped)
         and not IsPedDeadOrDying(ped, true)
+        and not isClaimedByOtherRecruiter(ped)
 end
 
-local function makePedFollowPlayer(ped)
+local function configureBodyguardPed(ped)
     local meta = pedMeta[ped] or {}
     pedMeta[ped] = meta
-    local group = GetPlayerGroup(PlayerId())
 
     SetBlockingOfNonTemporaryEvents(ped, false)
     SetPedCanRagdoll(ped, true)
@@ -1028,16 +1726,84 @@ local function makePedFollowPlayer(ped)
     SetPedCombatAbility(ped, 2)
     SetPedCombatMovement(ped, 2)
     SetPedCombatRange(ped, 2)
-    SetPedAsGroupMember(ped, group)
-    SetPedNeverLeavesGroup(ped, true)
-    SetPedCanTeleportToGroupLeader(ped, group, true)
-    SetGroupSeparationRange(group, Config.Bodyguard.groupSeparationRange or 35.0)
-    SetGroupFormation(group, Config.Bodyguard.groupFormation or 0)
-    SetGroupFormationSpacing(group, Config.Bodyguard.groupSpacing or 2.0, Config.Bodyguard.groupSpacing or 2.0, Config.Bodyguard.groupSpacing or 2.0)
+    SetPedNeverLeavesGroup(ped, false)
+    RemovePedFromGroup(ped)
+end
 
-    meta.nextFollowAt = 0
-    meta.nextVehicleAt = 0
-    meta.intent = 'native_group'
+local function makePedFollowPlayer(ped)
+    local meta = pedMeta[ped] or {}
+    pedMeta[ped] = meta
+
+    if not requestEntityControl(ped, 500) then
+        meta.nextFollowAt = 0
+        return false
+    end
+
+    configureBodyguardPed(ped)
+
+    if not meta.nextFollowAt or GetGameTimer() >= meta.nextFollowAt then
+        TaskFollowToOffsetOfEntity(ped, PlayerPedId(), 0.0, -2.0, 0.0, 2.2, -1, 3.0, true)
+        meta.nextFollowAt = GetGameTimer() + (Config.Bodyguard.followRefreshMs or 2500)
+    end
+
+    meta.groupId = nil
+    meta.intent = 'follow_owner'
+    return true
+end
+
+local function syncBodyguardWeapon(ped, meta, hasEnemy)
+    if Config.Bodyguard.syncWeaponWithOwner == false or hasEnemy then
+        return
+    end
+
+    local playerWeapon = GetSelectedPedWeapon(PlayerPedId())
+    local unarmed = joaat('WEAPON_UNARMED')
+
+    if playerWeapon == unarmed then
+        if GetSelectedPedWeapon(ped) ~= unarmed then
+            SetCurrentPedWeapon(ped, unarmed, true)
+        end
+        meta.weaponHolstered = true
+        return
+    end
+
+    if meta.weaponHolstered or GetSelectedPedWeapon(ped) == unarmed then
+        if meta.combatWeaponHash and HasPedGotWeapon(ped, meta.combatWeaponHash, false) then
+            SetCurrentPedWeapon(ped, meta.combatWeaponHash, true)
+            SetPedAmmo(ped, meta.combatWeaponHash, 9999)
+            SetPedInfiniteAmmo(ped, true, meta.combatWeaponHash)
+        else
+            armPed(ped, randomFrom(Config.Bodyguard.weapons, 'WEAPON_PISTOL'))
+        end
+        meta.weaponHolstered = false
+    end
+end
+
+local function canBodyguardUseVehicle(vehicle)
+    if not DoesEntityExist(vehicle) then
+        return false
+    end
+
+    if Config.Bodyguard.allowLockedVehicles then
+        return true
+    end
+
+    local lockStatus = GetVehicleDoorLockStatus(vehicle)
+    return lockStatus == 0 or lockStatus == 1
+end
+
+local function reserveVehicleSeats(vehicle, reservedSeats)
+    if not DoesEntityExist(vehicle) then
+        return
+    end
+
+    local seats = GetVehicleModelNumberOfSeats(GetEntityModel(vehicle))
+    for seat = -1, seats - 2 do
+        local occupant = GetPedInVehicleSeat(vehicle, seat)
+        if occupant and occupant ~= 0 then
+            reservedSeats[seat] = occupant
+        end
+    end
 end
 
 local function getFreePassengerSeat(vehicle, reservedSeats)
@@ -1047,7 +1813,8 @@ local function getFreePassengerSeat(vehicle, reservedSeats)
 
     local seats = GetVehicleModelNumberOfSeats(GetEntityModel(vehicle))
     for seat = 0, seats - 2 do
-        if IsVehicleSeatFree(vehicle, seat) and not (reservedSeats and reservedSeats[seat]) then
+        if not reservedSeats[seat] and IsVehicleSeatFree(vehicle, seat) then
+            reservedSeats[seat] = true
             return seat
         end
     end
@@ -1055,133 +1822,73 @@ local function getFreePassengerSeat(vehicle, reservedSeats)
     return nil
 end
 
-local function canBodyguardEnterVehicle(vehicle)
-    if not DoesEntityExist(vehicle) then
+local function syncBodyguardVehicle(ped, meta, playerVehicle, reservedSeats, hasEnemy)
+    if Config.Bodyguard.syncVehicleWithOwner == false or hasEnemy then
         return false
     end
 
-    if Config.Bodyguard.canEnterVehicle then
-        local ok, result = pcall(Config.Bodyguard.canEnterVehicle, vehicle)
-        if ok then
-            return result == true
+    local now = GetGameTimer()
+    local pedVehicle = IsPedInAnyVehicle(ped, false) and GetVehiclePedIsIn(ped, false) or 0
+
+    if playerVehicle == 0 then
+        meta.vehicleTarget = nil
+        meta.vehicleSeat = nil
+        if pedVehicle ~= 0 and Config.Bodyguard.leaveVehicleWhenOwnerExits ~= false and (not meta.nextVehicleAt or now >= meta.nextVehicleAt) then
+            requestEntityControl(ped, 500)
+            TaskLeaveVehicle(ped, pedVehicle, 0)
+            meta.nextVehicleAt = now + (Config.Bodyguard.vehicleRetryMs or 1800)
+            meta.intent = 'leave_vehicle'
+            return true
         end
-
-        debugLog('bodyguard vehicle lock check failed', result)
-    end
-
-    local lockStatus = GetVehicleDoorLockStatus(vehicle)
-    return Config.Bodyguard.allowLockedVehicles or lockStatus == 0 or lockStatus == 1
-end
-
-local function putBodyguardInVehicle(ped, vehicle, reservedSeats)
-    if not DoesEntityExist(ped) or not DoesEntityExist(vehicle) then
         return false
     end
 
-    if IsPedInAnyVehicle(ped, false) then
-        return GetVehiclePedIsIn(ped, false) == vehicle
+    if pedVehicle == playerVehicle then
+        meta.vehicleTarget = playerVehicle
+        meta.intent = 'inside_owner_vehicle'
+        return true
     end
 
-    if not canBodyguardEnterVehicle(vehicle) then
+    if pedVehicle ~= 0 and pedVehicle ~= playerVehicle then
+        if not meta.nextVehicleAt or now >= meta.nextVehicleAt then
+            requestEntityControl(ped, 500)
+            TaskLeaveVehicle(ped, pedVehicle, 0)
+            meta.nextVehicleAt = now + (Config.Bodyguard.vehicleRetryMs or 1800)
+            meta.intent = 'switch_vehicle'
+        end
+        return true
+    end
+
+    if not canBodyguardUseVehicle(playerVehicle) then
         return false
     end
 
-    local seat = getFreePassengerSeat(vehicle, reservedSeats)
+    local distance = #(GetEntityCoords(ped) - GetEntityCoords(playerVehicle))
+    if distance > (Config.Bodyguard.enterVehicleDistance or 45.0) then
+        return false
+    end
+
+    if meta.nextVehicleAt and now < meta.nextVehicleAt and meta.vehicleTarget == playerVehicle then
+        return true
+    end
+
+    local seat = getFreePassengerSeat(playerVehicle, reservedSeats)
     if seat == nil then
         return false
     end
 
-    if reservedSeats then
-        reservedSeats[seat] = ped
-    end
-
-    local meta = pedMeta[ped] or {}
-    pedMeta[ped] = meta
-    meta.vehicleState = 'entering'
-    meta.vehicleEntity = vehicle
-    meta.vehicleSeat = seat
-    meta.leaveVehicleAt = nil
-
-    ClearPedTasks(ped)
-
+    requestEntityControl(ped, 500)
     if Config.Bodyguard.warpIntoVehicle then
-        TaskWarpPedIntoVehicle(ped, vehicle, seat)
-        meta.vehicleState = 'inside'
-        meta.vehicleSeat = seat
-        meta.vehicleEntity = vehicle
-        meta.leaveVehicleAt = nil
-        return true
+        TaskWarpPedIntoVehicle(ped, playerVehicle, seat)
+    else
+        TaskEnterVehicle(ped, playerVehicle, 10000, seat, 2.0, 1, 0)
     end
 
-    TaskEnterVehicle(ped, vehicle, 8000, seat, 2.0, 1, 0)
-    meta.enteringVehicleUntil = GetGameTimer() + (Config.Bodyguard.enterVehicleGraceMs or 900)
-    meta.vehicleTaskStartedAt = GetGameTimer()
+    meta.vehicleTarget = playerVehicle
+    meta.vehicleSeat = seat
+    meta.nextVehicleAt = now + (Config.Bodyguard.vehicleRetryMs or 1800)
+    meta.intent = 'enter_owner_vehicle'
     return true
-end
-
-local function taskBodyguardLeaveVehicle(ped, meta, vehicle, now)
-    if not DoesEntityExist(vehicle) then
-        return
-    end
-
-    if meta.leaveVehicleAt and now < meta.leaveVehicleAt then
-        return
-    end
-
-    meta.leaveVehicleAt = now + 500
-    meta.vehicleState = 'leaving'
-    meta.vehicleEntity = nil
-    meta.vehicleSeat = nil
-    meta.intent = 'leave_vehicle'
-    TaskLeaveVehicle(ped, vehicle, 0)
-end
-
-local function normalizeBodyguardVehicleState(ped, meta, pedVehicle, playerVehicle, now)
-    if pedVehicle ~= 0 then
-        meta.vehicleState = 'inside'
-        meta.vehicleEntity = pedVehicle
-        meta.enteringVehicleUntil = nil
-        return
-    end
-
-    if meta.vehicleState ~= 'entering' then
-        return
-    end
-
-    if not meta.enteringVehicleUntil then
-        meta.vehicleState = nil
-        meta.vehicleEntity = nil
-        meta.vehicleSeat = nil
-        meta.vehicleTaskStartedAt = nil
-        return
-    end
-
-    local graceExpired = meta.enteringVehicleUntil and now >= meta.enteringVehicleUntil
-    local stuckExpired = meta.vehicleTaskStartedAt and now >= meta.vehicleTaskStartedAt + (Config.Bodyguard.clearStuckVehicleTaskMs or 3500)
-    local wrongVehicle = playerVehicle ~= 0 and meta.vehicleEntity and meta.vehicleEntity ~= playerVehicle
-
-    if graceExpired or stuckExpired or wrongVehicle then
-        meta.vehicleState = nil
-        meta.vehicleEntity = nil
-        meta.vehicleSeat = nil
-        meta.enteringVehicleUntil = nil
-        meta.vehicleTaskStartedAt = nil
-        ClearPedSecondaryTask(ped)
-    end
-end
-
-local function reserveExistingVehicleSeats(vehicle, reservedSeats)
-    if not DoesEntityExist(vehicle) then
-        return
-    end
-
-    local seats = GetVehicleModelNumberOfSeats(GetEntityModel(vehicle))
-    for seat = 0, seats - 2 do
-        local occupant = GetPedInVehicleSeat(vehicle, seat)
-        if occupant and occupant ~= 0 then
-            reservedSeats[seat] = occupant
-        end
-    end
 end
 
 local function stopBodyguardFriendlyFire(ped)
@@ -1217,6 +1924,52 @@ local function stopBodyguardFriendlyFire(ped)
     end
 end
 
+local function stopGangFriendlyFire(ped)
+    if not DoesEntityExist(ped) or not myGang then
+        return
+    end
+
+    local meta = getGangNpcMeta(ped)
+    if not meta or meta.owner ~= myGang then
+        return
+    end
+
+    if meta.status == 'recruited' and getRecruitOwnerCitizenId(ped, meta) ~= myCitizenId then
+        SetPedAsEnemy(ped, false)
+        SetCanAttackFriendly(ped, false, false)
+        SetPedCanBeTargettedByPlayer(ped, PlayerId(), false)
+        return
+    end
+
+    local playerPed = PlayerPedId()
+    if IsPedInCombat(ped, playerPed)
+        or HasEntityBeenDamagedByEntity(playerPed, ped, true)
+        or HasEntityBeenDamagedByEntity(ped, playerPed, true) then
+        ClearPedTasks(ped)
+        ClearPedSecondaryTask(ped)
+        ClearEntityLastDamageEntity(ped)
+        ClearEntityLastDamageEntity(playerPed)
+    end
+
+    SetPedAsEnemy(ped, false)
+    SetCanAttackFriendly(ped, false, false)
+    if Config.Gangs[myGang] then
+        SetPedRelationshipGroupHash(ped, joaat(Config.Gangs[myGang].relationship))
+    end
+end
+
+local function protectFriendlyGangNpcs()
+    if not myGang then
+        return
+    end
+
+    for _, ped in ipairs(GetGamePool('CPed')) do
+        if ped ~= PlayerPedId() and DoesEntityExist(ped) and not IsPedDeadOrDying(ped, true) then
+            stopGangFriendlyFire(ped)
+        end
+    end
+end
+
 local function nearestEnemyAmbientPed(coords, owner, ignoredPed, maxDistance)
     local bestPed = nil
     local bestDistance = maxDistance or (Config.Spawn.hostileRange or 70.0)
@@ -1239,114 +1992,209 @@ local function nearestEnemyAmbientPed(coords, owner, ignoredPed, maxDistance)
     return bestPed
 end
 
+local function canBodyguardTargetPed(ped, target, owner, zoneId, maxDistance)
+    if target == ped
+        or not owner
+        or not zoneId
+        or not DoesEntityExist(target)
+        or IsPedDeadOrDying(target, true) then
+        return false
+    end
+
+    local meta = getGangNpcMeta(target)
+    if not meta or not meta.owner or meta.owner == owner then
+        return false
+    end
+
+    if meta.zoneId and meta.zoneId ~= zoneId then
+        return false
+    end
+
+    local distance = #(GetEntityCoords(ped) - GetEntityCoords(target))
+    if distance > (maxDistance or Config.Spawn.hostileRange or 70.0) then
+        return false
+    end
+
+    return HasEntityClearLosToEntity(ped, target, 17), distance
+end
+
+local function nearestEnemyNpcInZone(ped, owner, zoneId, maxDistance)
+    local bestPed = nil
+    local bestDistance = maxDistance or (Config.Spawn.hostileRange or 70.0)
+
+    local function scanList(list)
+        for _, target in ipairs(list or {}) do
+            local ok, distance = canBodyguardTargetPed(ped, target, owner, zoneId, bestDistance)
+            if ok and distance < bestDistance then
+                bestPed = target
+                bestDistance = distance
+            end
+        end
+    end
+
+    scanList(ambientPeds[zoneId])
+    scanList(wavePeds)
+    scanList(recruitedPeds)
+    scanList(GetGamePool('CPed'))
+
+    return bestPed, bestDistance
+end
+
+local function nearestEnemyPlayerInZone(ped, owner, zoneId, maxDistance)
+    local bestPed = nil
+    local bestDistance = maxDistance or (Config.Spawn.hostileRange or 70.0)
+    local myServerId = GetPlayerServerId(PlayerId())
+
+    if not owner or not zoneId then
+        return nil, bestDistance
+    end
+
+    for serverId, info in pairs(gangMemberZones) do
+        if serverId ~= myServerId and info.gang and info.gang ~= owner and info.zoneId == zoneId then
+            local player = GetPlayerFromServerId(serverId)
+            if player ~= -1 then
+                local target = GetPlayerPed(player)
+                if DoesEntityExist(target) and not IsPedDeadOrDying(target, true) then
+                    local distance = #(GetEntityCoords(ped) - GetEntityCoords(target))
+                    if distance < bestDistance and HasEntityClearLosToEntity(ped, target, 17) then
+                        bestPed = target
+                        bestDistance = distance
+                    end
+                end
+            end
+        end
+    end
+
+    return bestPed, bestDistance
+end
+
+local function nearestBodyguardEnemy(ped, owner, zoneId, maxDistance)
+    local npcPed, npcDistance = nearestEnemyNpcInZone(ped, owner, zoneId, maxDistance)
+    local playerPed, playerDistance = nearestEnemyPlayerInZone(ped, owner, zoneId, maxDistance)
+
+    if playerPed and (not npcPed or playerDistance <= npcDistance) then
+        return playerPed
+    end
+
+    return npcPed
+end
+
 local function commandBodyguards()
     local playerPed = PlayerPedId()
-    local now = GetGameTimer()
-    local playerInVehicle = IsPedInAnyVehicle(playerPed, false)
-    local playerVehicle = playerInVehicle and GetVehiclePedIsIn(playerPed, false) or 0
-    local vehicleChanged = playerVehicle ~= lastBodyguardPlayerVehicle
-    local reservedVehicleSeats = {}
-    lastBodyguardPlayerVehicle = playerVehicle
+    local playerVehicle = IsPedInAnyVehicle(playerPed, false) and GetVehiclePedIsIn(playerPed, false) or 0
+    local reservedSeats = {}
 
     if playerVehicle ~= 0 then
-        reserveExistingVehicleSeats(playerVehicle, reservedVehicleSeats)
+        reserveVehicleSeats(playerVehicle, reservedSeats)
     end
 
     cleanupPedList(recruitedPeds)
 
-    for _, ped in ipairs(recruitedPeds) do
+    for i = #recruitedPeds, 1, -1 do
+        local ped = recruitedPeds[i]
         if DoesEntityExist(ped) and not IsPedDeadOrDying(ped, true) then
             local meta = pedMeta[ped] or {}
             pedMeta[ped] = meta
+            local ownerCitizenId = getRecruitOwnerCitizenId(ped, meta)
 
-            meta.status = 'recruited'
-            meta.owner = myGang or meta.owner
-
-            if vehicleChanged then
-                meta.nextVehicleAt = 0
-                meta.nextFollowAt = 0
-                meta.leaveVehicleAt = 0
-                meta.enteringVehicleUntil = nil
-                meta.vehicleTaskStartedAt = nil
-            end
-
-            stopBodyguardFriendlyFire(ped)
-            SetBlockingOfNonTemporaryEvents(ped, false)
-            SetPedKeepTask(ped, true)
-            SetPedRelationshipGroupHash(ped, joaat(bodyguardRelationship))
-            SetPedAsEnemy(ped, false)
-            SetPedAsGroupMember(ped, GetPlayerGroup(PlayerId()))
-            SetPedNeverLeavesGroup(ped, true)
-
-            local pedVehicle = IsPedInAnyVehicle(ped, false) and GetVehiclePedIsIn(ped, false) or 0
-            normalizeBodyguardVehicleState(ped, meta, pedVehicle, playerVehicle, now)
-
-            if playerVehicle ~= 0 and meta.vehicleState == 'entering' and meta.vehicleEntity == playerVehicle and meta.vehicleSeat ~= nil then
-                reservedVehicleSeats[meta.vehicleSeat] = ped
-            end
-
-            if playerInVehicle and playerVehicle ~= 0 then
-                if pedVehicle == playerVehicle then
-                    meta.vehicleState = 'inside'
-                    meta.vehicleEntity = playerVehicle
-                    meta.enteringVehicleUntil = nil
-                    meta.intent = 'vehicle_idle'
-                    goto continue
+            if ownerCitizenId ~= myCitizenId then
+                if NetworkHasControlOfEntity(ped) then
+                    ClearPedTasks(ped)
+                    ClearPedSecondaryTask(ped)
+                    SetPedNeverLeavesGroup(ped, false)
+                    RemovePedFromGroup(ped)
                 end
+                meta.groupId = nil
+                table.remove(recruitedPeds, i)
+            else
+                if requestEntityControl(ped, 350) then
+                    meta.status = 'recruited'
+                    meta.owner = myGang or meta.owner
 
-                if pedVehicle ~= 0 and pedVehicle ~= playerVehicle then
-                    taskBodyguardLeaveVehicle(ped, meta, pedVehicle, now)
-                    goto continue
-                end
+                    stopBodyguardFriendlyFire(ped)
+                    configureBodyguardPed(ped)
 
-                local distance = #(GetEntityCoords(ped) - GetEntityCoords(playerPed))
-
-                if meta.vehicleState == 'entering' and meta.vehicleEntity == playerVehicle and meta.enteringVehicleUntil and now < meta.enteringVehicleUntil then
-                    meta.intent = 'enter_vehicle_wait'
-                    goto continue
-                end
-
-                if distance >= (Config.Bodyguard.teleportDistance or 85.0) then
-                    SetEntityCoords(ped, GetEntityCoords(playerPed).x + math.random(-2, 2), GetEntityCoords(playerPed).y + math.random(-2, 2), GetEntityCoords(playerPed).z, false, false, false, false)
-                    distance = #(GetEntityCoords(ped) - GetEntityCoords(playerPed))
-                    meta.nextVehicleAt = 0
-                end
-
-                if distance <= (Config.Bodyguard.enterVehicleDistance or 12.0)
-                    and canBodyguardEnterVehicle(playerVehicle)
-                    and (not meta.nextVehicleAt or now >= meta.nextVehicleAt) then
-                    meta.nextVehicleAt = now + (Config.Bodyguard.vehicleEnterRetryMs or 2500)
-                    if putBodyguardInVehicle(ped, playerVehicle, reservedVehicleSeats) then
-                        meta.intent = 'enter_vehicle'
-                        goto continue
+                    local pedCoords = GetEntityCoords(ped)
+                    local zoneId = zoneIdForCoords(pedCoords) or currentPlayerZoneId()
+                    local enemy = nearestBodyguardEnemy(ped, meta.owner, zoneId, Config.Spawn.hostileRange or 70.0)
+                    if enemy then
+                        forceCombatPed(ped, enemy)
+                        meta.intent = 'combat'
                     end
+
+                    syncBodyguardWeapon(ped, meta, enemy ~= nil)
+                    local vehicleBusy = syncBodyguardVehicle(ped, meta, playerVehicle, reservedSeats, enemy ~= nil)
+
+                    local distance = #(pedCoords - GetEntityCoords(playerPed))
+                    if not enemy and not vehicleBusy and distance >= (Config.Bodyguard.teleportDistance or 85.0) then
+                        SetEntityCoords(ped, GetEntityCoords(playerPed).x + math.random(-2, 2), GetEntityCoords(playerPed).y + math.random(-2, 2), GetEntityCoords(playerPed).z, false, false, false, false)
+                        meta.nextFollowAt = 0
+                    end
+
+                    if not enemy and not vehicleBusy then
+                        makePedFollowPlayer(ped)
+                    end
+                else
+                    meta.nextFollowAt = 0
                 end
-
-                meta.intent = 'native_group'
-                goto continue
             end
-
-            if pedVehicle ~= 0 then
-                taskBodyguardLeaveVehicle(ped, meta, pedVehicle, now)
-                goto continue
-            end
-
-            local distance = #(GetEntityCoords(ped) - GetEntityCoords(playerPed))
-            if distance >= (Config.Bodyguard.teleportDistance or 85.0) then
-                SetEntityCoords(ped, GetEntityCoords(playerPed).x + math.random(-2, 2), GetEntityCoords(playerPed).y + math.random(-2, 2), GetEntityCoords(playerPed).z, false, false, false, false)
-                meta.nextFollowAt = 0
-            end
-
-            meta.intent = 'native_group'
-
-            ::continue::
         end
     end
+end
+
+local function finalizeRecruit(ped, claim)
+    for _, recruitedPed in ipairs(recruitedPeds) do
+        if recruitedPed == ped then
+            return
+        end
+    end
+
+    for zoneId, list in pairs(ambientPeds) do
+        for i = #list, 1, -1 do
+            if list[i] == ped then
+                table.remove(list, i)
+            end
+        end
+    end
+
+    recruitedPeds[#recruitedPeds + 1] = ped
+    local currentMeta = getGangNpcMeta(ped)
+    local netId = NetworkGetNetworkIdFromEntity(ped)
+    if netId and netId ~= 0 and claim then
+        setLocalRecruitClaim(netId, claim)
+    end
+    pedMeta[ped] = pedMeta[ped] or { owner = currentMeta and currentMeta.owner or myGang, zoneId = currentMeta and currentMeta.zoneId or nil }
+    pedMeta[ped].status = 'recruited'
+    pedMeta[ped].recruitOwnerCitizenId = claim and claim.citizenId or myCitizenId
+    pedMeta[ped].recruitOwnerServerId = claim and claim.serverId or GetPlayerServerId(PlayerId())
+    setGangNpcState(ped, pedMeta[ped].owner, 'recruited', pedMeta[ped].zoneId)
+    reportedDead[ped] = nil
+    removePedBlip(ped)
+    ClearPedTasksImmediately(ped)
+    ClearPedSecondaryTask(ped)
+    ClearEntityLastDamageEntity(ped)
+    ClearEntityLastDamageEntity(PlayerPedId())
+    requestEntityControl(ped, 1000)
+    configureBodyguardPed(ped)
+    SetPedCanBeTargetted(ped, false)
+    SetPedCanBeTargettedByPlayer(ped, PlayerId(), false)
+    refreshBodyguardRelationships()
+    RemoveAllPedWeapons(ped, true)
+    armPed(ped, randomFrom(Config.Bodyguard.weapons, 'WEAPON_PISTOL'))
+    makePedFollowPlayer(ped)
+    setRecruitedTarget(ped)
+    notify(('Membro recrutado. Grupo: %s/%s'):format(#recruitedPeds, Config.RecruitLimit))
 end
 
 recruitNearest = function(targetPed)
     if not myGang then
         notify('Voce nao esta em uma gangue.')
+        return
+    end
+
+    if not myCitizenId then
+        notify('Seu identificador ainda nao carregou. Tente novamente em instantes.')
+        TriggerServerEvent('gangdomination:server:requestState')
         return
     end
 
@@ -1366,39 +2214,35 @@ recruitNearest = function(targetPed)
         return
     end
 
-    for zoneId, list in pairs(ambientPeds) do
-        for i = #list, 1, -1 do
-            if list[i] == ped then
-                table.remove(list, i)
-            end
-        end
+    local ownerCitizenId = getRecruitClaim(ped)
+    if ownerCitizenId and ownerCitizenId ~= myCitizenId then
+        notify('Esse membro ja foi recrutado por outro jogador.')
+        return
     end
 
-    recruitedPeds[#recruitedPeds + 1] = ped
-    pedMeta[ped] = pedMeta[ped] or { owner = myGang }
-    pedMeta[ped].status = 'recruited'
-    reportedDead[ped] = nil
-    removePedBlip(ped)
-    ClearPedTasksImmediately(ped)
-    ClearPedSecondaryTask(ped)
-    ClearEntityLastDamageEntity(ped)
-    ClearEntityLastDamageEntity(PlayerPedId())
-    SetPedRelationshipGroupHash(ped, joaat(bodyguardRelationship))
-    SetPedAsEnemy(ped, false)
-    SetCanAttackFriendly(ped, false, false)
-    SetPedCanBeTargetted(ped, false)
-    SetPedCanBeTargettedByPlayer(ped, PlayerId(), false)
-    refreshBodyguardRelationships()
-    RemoveAllPedWeapons(ped, true)
-    armPed(ped, randomFrom(Config.Bodyguard.weapons, 'WEAPON_PISTOL'))
-    makePedFollowPlayer(ped)
-    setRecruitedTarget(ped)
-    notify(('Membro recrutado. Grupo: %s/%s'):format(#recruitedPeds, Config.RecruitLimit))
+    local netId = waitForEntityNetId(ped, 1500)
+    if not netId or netId == 0 then
+        notify('Nao foi possivel vincular esse NPC agora.')
+        return
+    end
+
+    if pendingRecruitClaims[netId] then
+        return
+    end
+
+    pendingRecruitClaims[netId] = ped
+    local meta = getGangNpcMeta(ped)
+    TriggerServerEvent('gangdomination:server:claimRecruit', netId, meta and meta.owner)
 end
 
 releaseRecruits = function()
     for _, ped in ipairs(recruitedPeds) do
         if DoesEntityExist(ped) then
+            local netId = NetworkGetNetworkIdFromEntity(ped)
+            if netId and netId ~= 0 then
+                setLocalRecruitClaim(netId, nil)
+                TriggerServerEvent('gangdomination:server:releaseRecruit', netId)
+            end
             removeTargetFromPed(ped)
             removePedBlip(ped)
             local owner = pedMeta[ped] and pedMeta[ped].owner
@@ -1406,6 +2250,7 @@ releaseRecruits = function()
             if owner and Config.Gangs[owner] then
                 SetPedRelationshipGroupHash(ped, joaat(Config.Gangs[owner].relationship))
             end
+            setGangNpcState(ped, owner, 'ambient', nil)
             SetPedCanBeTargetted(ped, true)
             SetPedCanBeTargettedByPlayer(ped, PlayerId(), true)
             RemoveAllPedWeapons(ped, true)
@@ -1420,7 +2265,14 @@ end
 local function deleteRecruits()
     for _, ped in ipairs(recruitedPeds) do
         if DoesEntityExist(ped) then
+            local netId = NetworkGetNetworkIdFromEntity(ped)
+            if netId and netId ~= 0 then
+                setLocalRecruitClaim(netId, nil)
+                TriggerServerEvent('gangdomination:server:releaseRecruit', netId)
+            end
             removeTargetFromPed(ped)
+            reportedDead[ped] = nil
+            deadBodyCleanup[ped] = nil
             pedMeta[ped] = nil
             DeleteEntity(ped)
         end
@@ -1438,13 +2290,18 @@ local function commandTerritories()
 end
 
 local function aggroZoneAgainstPlayer(zoneId, playerPed)
+    local owner = getZoneOwner(zoneId)
+    if myGang and owner == myGang then
+        return
+    end
+
     aggroedZones[zoneId] = GetGameTimer() + 120000
     local list = ambientPeds[zoneId]
     if not list then
         return
     end
 
-    setGangPlayerHostility(getZoneOwner(zoneId), true)
+    setGangPlayerHostility(owner, true)
 
     for _, ped in ipairs(list) do
         if DoesEntityExist(ped) and not IsPedDeadOrDying(ped, true) then
@@ -1594,6 +2451,10 @@ local function handleGangHostility()
         for _, ped in ipairs(list) do
             if DoesEntityExist(ped) and not IsPedDeadOrDying(ped, true) then
                 local pedCoords = GetEntityCoords(ped)
+                if myGang and owner == myGang then
+                    stopGangFriendlyFire(ped)
+                end
+
                 local enemyPed = nearestEnemyAmbientPed(pedCoords, owner, ped, Config.Spawn.hostileRange or 70.0)
                 if enemyPed then
                     forceCombatPed(ped, enemyPed)
@@ -1631,6 +2492,7 @@ local function reportDeadPeds()
             removeTargetFromPed(ped)
             removePedBlip(ped)
             pedMeta[ped] = nil
+            scheduleDeadBodyCleanup(ped)
             if info.type == 'ambient' then
                 TriggerServerEvent('gangdomination:server:npcKilled', info.zoneId, info.owner)
             elseif info.type == 'wave' then
@@ -1645,16 +2507,28 @@ local function cleanupWaves()
     for _, ped in ipairs(wavePeds) do
         if DoesEntityExist(ped) then
             removePedBlip(ped)
-            DeleteEntity(ped)
+            reportedDead[ped] = nil
+            pedMeta[ped] = nil
+            if not ownedWavePeds[ped] then
+                deadBodyCleanup[ped] = nil
+            elseif IsPedDeadOrDying(ped, true) then
+                scheduleDeadBodyCleanup(ped)
+            else
+                deadBodyCleanup[ped] = nil
+                DeleteEntity(ped)
+            end
         end
     end
     for _, vehicle in ipairs(waveVehicles) do
-        if DoesEntityExist(vehicle) then
+        if DoesEntityExist(vehicle) and ownedWaveVehicles[vehicle] then
             DeleteEntity(vehicle)
         end
     end
     wavePeds = {}
     waveVehicles = {}
+    ownedWavePeds = {}
+    ownedWaveVehicles = {}
+    waveMissingReported = {}
 end
 
 local function roadPointAround(center, minDistance, maxDistance)
@@ -1676,8 +2550,107 @@ local function spawnAttackVehicle(model, coords, heading)
     local vehicle = CreateVehicle(hash, coords.x, coords.y, coords.z, heading, true, true)
     SetEntityAsMissionEntity(vehicle, true, true)
     SetVehicleEngineOn(vehicle, true, true, false)
+    ensureNetworkedEntity(vehicle)
     SetModelAsNoLongerNeeded(hash)
     return vehicle
+end
+
+local function getWaveAttackTarget(attack, originCoords)
+    if not attack then
+        return nil, originCoords
+    end
+
+    local zone = getZoneConfig(attack.zoneId)
+    local bestPed = nil
+    local bestDistance = 999999.0
+
+    local function considerPed(ped)
+        if DoesEntityExist(ped) and not IsPedDeadOrDying(ped, true) then
+            local coords = GetEntityCoords(ped)
+            if not zone or #(coords - zone.coords) <= zone.radius then
+                local distance = #(originCoords - coords)
+                if distance < bestDistance then
+                    bestPed = ped
+                    bestDistance = distance
+                end
+            end
+        end
+    end
+
+    if myGang == attack.attacker then
+        considerPed(PlayerPedId())
+    end
+
+    for serverId, info in pairs(gangMemberZones) do
+        if info.gang == attack.attacker and info.zoneId == attack.zoneId then
+            local player = GetPlayerFromServerId(serverId)
+            if player ~= -1 then
+                considerPed(GetPlayerPed(player))
+            end
+        end
+    end
+
+    if bestPed then
+        return bestPed, GetEntityCoords(bestPed)
+    end
+
+    return nil, zone and zone.coords or originCoords
+end
+
+local function driveWaveVehicleToTarget(ped, vehicle, targetCoords, meta)
+    if not DoesEntityExist(vehicle) or GetPedInVehicleSeat(vehicle, -1) ~= ped or not targetCoords then
+        return
+    end
+
+    local now = GetGameTimer()
+    local vehicleCoords = GetEntityCoords(vehicle)
+    local distanceToTarget = #(vehicleCoords - targetCoords)
+
+    if not meta.lastDriveCoords or #(vehicleCoords - meta.lastDriveCoords) >= (Config.Waves.stuckDistance or 4.0) then
+        meta.lastDriveCoords = vehicleCoords
+        meta.driveStuckSince = now
+    elseif not meta.driveStuckSince then
+        meta.driveStuckSince = now
+    end
+
+    if distanceToTarget > (Config.Waves.dismountDistance or 45.0)
+        and meta.driveStuckSince
+        and now - meta.driveStuckSince >= (Config.Waves.stuckFallbackMs or 12000) then
+        local fallbackCoords, fallbackHeading = roadPointAround(targetCoords, Config.Waves.fallbackRoadDistance or 38.0, (Config.Waves.fallbackRoadDistance or 38.0) + 22.0)
+        requestEntityControl(vehicle, 500)
+        SetEntityCoords(vehicle, fallbackCoords.x, fallbackCoords.y, fallbackCoords.z, false, false, false, false)
+        SetEntityHeading(vehicle, fallbackHeading or GetEntityHeading(vehicle))
+        SetVehicleOnGroundProperly(vehicle)
+        meta.lastDriveCoords = fallbackCoords
+        meta.driveStuckSince = now
+        meta.nextDriveUpdate = 0
+    end
+
+    if meta.nextDriveUpdate and now < meta.nextDriveUpdate then
+        return
+    end
+
+    TaskVehicleDriveToCoordLongrange(ped, vehicle, targetCoords.x, targetCoords.y, targetCoords.z, Config.Waves.vehicleCruiseSpeed or 24.0, 786603, Config.Waves.arrivalRadius or 18.0)
+    meta.nextDriveUpdate = now + (Config.Waves.driveRepathMs or 2500)
+end
+
+local function moveWavePedOnFoot(ped, targetPed, targetCoords, meta)
+    if targetPed and #(GetEntityCoords(ped) - GetEntityCoords(targetPed)) < (Config.CombatAI.maxDistance or 120.0) then
+        forceCombatPed(ped, targetPed)
+        return
+    end
+
+    if not targetCoords then
+        return
+    end
+
+    local now = GetGameTimer()
+    if meta.nextFootMoveAt and now < meta.nextFootMoveAt then
+        return
+    end
+
+    TaskGoStraightToCoord(ped, targetCoords.x, targetCoords.y, targetCoords.z, 2.4, -1, 0.0, 0.0)
+    meta.nextFootMoveAt = now + (Config.CombatAI.repathMs or 5000)
 end
 
 local function spawnWave(attack)
@@ -1692,9 +2665,8 @@ local function spawnWave(attack)
     local configuredVehicles = Config.Waves.vehiclesPerWave[attack.wave] or Config.Waves.vehiclesPerWave[#Config.Waves.vehiclesPerWave]
     local vehicleCount = math.max(configuredVehicles, math.ceil(pedCount / 4))
     local spawned = 0
-    local targetCoords = GetEntityCoords(PlayerPedId())
-
-    notify(('Ataque em %s: onda %s/%s'):format(zone.label, attack.wave, Config.RequiredWaves))
+    local pedNetIds = {}
+    local vehicleNetIds = {}
 
     for vehicleIndex = 1, vehicleCount do
         if spawned >= pedCount then
@@ -1707,6 +2679,11 @@ local function spawnWave(attack)
 
         if vehicle then
             waveVehicles[#waveVehicles + 1] = vehicle
+            ownedWaveVehicles[vehicle] = true
+            local vehicleNetId = waitForEntityNetId(vehicle, 1000)
+            if vehicleNetId then
+                vehicleNetIds[#vehicleNetIds + 1] = vehicleNetId
+            end
         end
 
         local seats = vehicle and math.min(GetVehicleModelNumberOfSeats(GetEntityModel(vehicle)) - 1, 3) or 0
@@ -1723,13 +2700,26 @@ local function spawnWave(attack)
                 if vehicle then
                     TaskWarpPedIntoVehicle(ped, vehicle, seat)
                     if seat == -1 then
-                        TaskVehicleDriveToCoordLongrange(ped, vehicle, targetCoords.x, targetCoords.y, targetCoords.z, Config.Waves.vehicleCruiseSpeed or 24.0, 786603, 12.0)
+                        local _, targetCoords = getWaveAttackTarget(attack, spawnCoords)
+                        pedMeta[ped] = { nextDriveUpdate = 0 }
+                        driveWaveVehicleToTarget(ped, vehicle, targetCoords, pedMeta[ped])
                     end
                 end
                 wavePeds[#wavePeds + 1] = ped
-                pedMeta[ped] = { zoneId = attack.zoneId, owner = attack.defender, status = 'wave', convoy = vehicle }
+                ownedWavePeds[ped] = true
+                pedMeta[ped] = pedMeta[ped] or {}
+                pedMeta[ped].zoneId = attack.zoneId
+                pedMeta[ped].owner = attack.defender
+                pedMeta[ped].status = 'wave'
+                pedMeta[ped].attacker = attack.attacker
+                pedMeta[ped].convoy = vehicle
+                setGangNpcState(ped, attack.defender, 'wave', attack.zoneId)
                 reportedDead[ped] = { zoneId = attack.zoneId, owner = attack.defender, type = 'wave' }
-                addEnemyBlip(ped)
+                refreshWavePedBlip(ped, pedMeta[ped])
+                local pedNetId = waitForEntityNetId(ped, 1000)
+                if pedNetId then
+                    pedNetIds[#pedNetIds + 1] = pedNetId
+                end
                 spawned = spawned + 1
             end
         end
@@ -1739,69 +2729,253 @@ local function spawnWave(attack)
         local coords = roadPointAround(zone.coords, Config.Waves.spawnDistance * 0.75, Config.Waves.spawnDistance)
         local ped = createGangPed(attack.defender, coords, nil, false)
         if ped then
-            forceCombatPed(ped, PlayerPedId())
             wavePeds[#wavePeds + 1] = ped
-            pedMeta[ped] = { zoneId = attack.zoneId, owner = attack.defender, status = 'wave' }
+            ownedWavePeds[ped] = true
+            pedMeta[ped] = { zoneId = attack.zoneId, owner = attack.defender, status = 'wave', attacker = attack.attacker }
+            setGangNpcState(ped, attack.defender, 'wave', attack.zoneId)
+            local targetPed = getWaveAttackTarget(attack, GetEntityCoords(ped))
+            if targetPed then
+                forceCombatPed(ped, targetPed)
+            end
             reportedDead[ped] = { zoneId = attack.zoneId, owner = attack.defender, type = 'wave' }
-            addEnemyBlip(ped)
+            refreshWavePedBlip(ped, pedMeta[ped])
+            local pedNetId = waitForEntityNetId(ped, 1000)
+            if pedNetId then
+                pedNetIds[#pedNetIds + 1] = pedNetId
+            end
             spawned = spawned + 1
         else
             break
         end
     end
+
+    if #pedNetIds > 0 or #vehicleNetIds > 0 then
+        TriggerServerEvent('gangdomination:server:waveSpawned', attack.zoneId, attack.wave, pedNetIds, vehicleNetIds)
+    end
 end
 
 local function updateWaveCombat()
-    local playerPed = PlayerPedId()
-    local playerCoords = GetEntityCoords(playerPed)
-    for _, ped in ipairs(wavePeds) do
-        if DoesEntityExist(ped) and not IsPedDeadOrDying(ped, true) then
-            local distance = #(GetEntityCoords(ped) - playerCoords)
+    for i = #wavePeds, 1, -1 do
+        local ped = wavePeds[i]
+        local meta = pedMeta[ped] or {}
+
+        if ownedWavePeds[ped] and not DoesEntityExist(ped) then
+            if not waveMissingReported[ped] and meta.zoneId then
+                waveMissingReported[ped] = true
+                TriggerServerEvent('gangdomination:server:waveNpcKilled', meta.zoneId)
+            end
+            removePedBlip(ped)
+            reportedDead[ped] = nil
+            pedMeta[ped] = nil
+            table.remove(wavePeds, i)
+        elseif DoesEntityExist(ped) and IsPedDeadOrDying(ped, true) then
+            removePedBlip(ped)
+            table.remove(wavePeds, i)
+        elseif DoesEntityExist(ped) then
+            refreshWavePedBlip(ped, meta)
+            stopGangFriendlyFire(ped)
+        end
+
+        if ownedWavePeds[ped] and DoesEntityExist(ped) and not IsPedDeadOrDying(ped, true) then
+            local meta = pedMeta[ped] or {}
+            pedMeta[ped] = meta
+            local attack = state.attacks and state.attacks[meta.zoneId]
+            local targetPed, targetCoords = getWaveAttackTarget(attack or {
+                zoneId = meta.zoneId,
+                attacker = meta.attacker,
+                defender = meta.owner
+            }, GetEntityCoords(ped))
+            local distance = targetCoords and #(GetEntityCoords(ped) - targetCoords) or 999999.0
+
             if IsPedInAnyVehicle(ped, false) and distance <= (Config.Waves.dismountDistance or 45.0) then
                 TaskLeaveVehicle(ped, GetVehiclePedIsIn(ped, false), 256)
                 SetBlockingOfNonTemporaryEvents(ped, false)
             elseif IsPedInAnyVehicle(ped, false) then
                 local vehicle = GetVehiclePedIsIn(ped, false)
-                local meta = pedMeta[ped] or {}
-                if GetPedInVehicleSeat(vehicle, -1) == ped and (not meta.nextDriveUpdate or GetGameTimer() >= meta.nextDriveUpdate) then
-                    TaskVehicleDriveToCoordLongrange(ped, vehicle, playerCoords.x, playerCoords.y, playerCoords.z, Config.Waves.vehicleCruiseSpeed or 24.0, 786603, 12.0)
-                    meta.nextDriveUpdate = GetGameTimer() + 3000
-                    pedMeta[ped] = meta
-                end
-            elseif not IsPedInAnyVehicle(ped, false) and distance < 120.0 then
-                forceCombatPed(ped, playerPed)
+                driveWaveVehicleToTarget(ped, vehicle, targetCoords, meta)
+            elseif distance > (Config.Waves.footRunDistance or 35.0) or not targetPed then
+                moveWavePedOnFoot(ped, targetPed, targetCoords, meta)
+            else
+                forceCombatPed(ped, targetPed)
             end
         end
     end
 end
 
-RegisterNetEvent('gangdomination:client:state', function(newState, gang, isBoss)
+RegisterNetEvent('gangdomination:client:claimRecruitResult', function(success, netId, claim, reason)
+    local ped = pendingRecruitClaims[netId]
+    pendingRecruitClaims[netId] = nil
+
+    if not success then
+        notify(reason == 'claimed' and 'Esse membro ja foi recrutado por outro jogador.' or 'Nao foi possivel recrutar esse membro.')
+        return
+    end
+
+    if not DoesEntityExist(ped) then
+        ped = NetworkGetEntityFromNetworkId(netId)
+    end
+
+    if not DoesEntityExist(ped) or IsPedDeadOrDying(ped, true) then
+        TriggerServerEvent('gangdomination:server:releaseRecruit', netId)
+        return
+    end
+
+    cleanupPedList(recruitedPeds)
+    if #recruitedPeds >= Config.RecruitLimit then
+        TriggerServerEvent('gangdomination:server:releaseRecruit', netId)
+        notify(('Limite de recrutamento atingido (%s NPCs).'):format(Config.RecruitLimit))
+        return
+    end
+
+    local ownerCitizenId = getRecruitClaim(ped)
+    if ownerCitizenId and ownerCitizenId ~= myCitizenId then
+        notify('Esse membro ja foi recrutado por outro jogador.')
+        return
+    end
+
+    finalizeRecruit(ped, claim)
+end)
+
+RegisterNetEvent('gangdomination:client:recruitClaimState', function(netId, claim)
+    setLocalRecruitClaim(netId, claim)
+
+    local ped = NetworkGetEntityFromNetworkId(tonumber(netId) or 0)
+    if not DoesEntityExist(ped) then
+        return
+    end
+
+    if claim and claim.citizenId ~= myCitizenId then
+        for i = #recruitedPeds, 1, -1 do
+            if recruitedPeds[i] == ped then
+                table.remove(recruitedPeds, i)
+            end
+        end
+
+        if NetworkHasControlOfEntity(ped) then
+            ClearPedTasks(ped)
+            ClearPedSecondaryTask(ped)
+            SetPedNeverLeavesGroup(ped, false)
+            RemovePedFromGroup(ped)
+        end
+        if pedMeta[ped] then
+            pedMeta[ped].groupId = nil
+            pedMeta[ped].intent = 'claimed_by_other'
+            pedMeta[ped].recruitOwnerCitizenId = claim.citizenId
+            pedMeta[ped].recruitOwnerServerId = claim.serverId
+        end
+    end
+end)
+
+RegisterNetEvent('gangdomination:client:state', function(newState, gang, isBoss, citizenId)
     state = newState or state
+    local previousGang = myGang
     if gang ~= nil then
         myGang = gang
     end
     myGangBoss = isBoss == true
+    myCitizenId = citizenId or myCitizenId
+    if previousGang and previousGang ~= myGang then
+        cleanupGangMemberBlips()
+    end
     refreshBodyguardRelationships()
+    refreshTrackedNpcBlips()
     rebuildBlips()
+end)
+
+RegisterNetEvent('gangdomination:client:memberZone', function(serverId, gangName, zoneId)
+    serverId = tonumber(serverId)
+    if not serverId or serverId == GetPlayerServerId(PlayerId()) then
+        return
+    end
+
+    if gangName and zoneId then
+        gangMemberZones[serverId] = { gang = gangName, zoneId = zoneId }
+    else
+        gangMemberZones[serverId] = nil
+        removeGangMemberBlip(serverId)
+    end
+
+    updateGangMemberBlips()
+end)
+
+local function hasWavePed(ped)
+    for _, existingPed in ipairs(wavePeds) do
+        if existingPed == ped then
+            return true
+        end
+    end
+
+    return false
+end
+
+local function trackWavePedNetId(attack, netId)
+    CreateThread(function()
+        local timeout = GetGameTimer() + 5000
+        local ped = NetworkGetEntityFromNetworkId(netId)
+
+        while (not DoesEntityExist(ped)) and GetGameTimer() < timeout do
+            Wait(100)
+            ped = NetworkGetEntityFromNetworkId(netId)
+        end
+
+        local currentAttack = state.attacks and state.attacks[attack.zoneId]
+        if not currentAttack
+            or currentAttack.wave ~= attack.wave
+            or not DoesEntityExist(ped)
+            or hasWavePed(ped) then
+            return
+        end
+
+        wavePeds[#wavePeds + 1] = ped
+        pedMeta[ped] = { zoneId = attack.zoneId, owner = attack.defender, status = 'wave' }
+        refreshWavePedBlip(ped, pedMeta[ped])
+    end)
+end
+
+RegisterNetEvent('gangdomination:client:waveEntities', function(attack, pedNetIds, vehicleNetIds)
+    if not attack or not isInvolvedGang(attack.attacker, attack.defender) then
+        return
+    end
+
+    for _, netId in ipairs(pedNetIds or {}) do
+        trackWavePedNetId(attack, netId)
+    end
+
+    for _, netId in ipairs(vehicleNetIds or {}) do
+        local vehicle = NetworkGetEntityFromNetworkId(netId)
+        if DoesEntityExist(vehicle) then
+            waveVehicles[#waveVehicles + 1] = vehicle
+        end
+    end
 end)
 
 RegisterNetEvent('p_ambulancejob/onDeathStateChange', function(deathType)
     setMedicalDeathState(deathType ~= nil and deathType ~= 'none', deathType or 'none')
 end)
 
-RegisterNetEvent('gangdomination:client:attackAbandonTimer', function(zoneId, remaining)
+RegisterNetEvent('gangdomination:client:attackAbandonTimer', function(zoneId, remaining, attackerGang)
     if remaining == nil then
+        attackAbandonTimers[zoneId] = nil
+        return
+    end
+
+    if not shouldShowZoneEvent(zoneId, attackerGang) then
         attackAbandonTimers[zoneId] = nil
         return
     end
 
     attackAbandonTimers[zoneId] = {
         remaining = math.max(0, math.floor(remaining)),
+        gang = attackerGang,
         expiresAt = GetGameTimer() + 1500
     }
 end)
 
-RegisterNetEvent('gangdomination:client:killProgress', function(zoneId, count, required)
+RegisterNetEvent('gangdomination:client:killProgress', function(zoneId, attackerGang, defenderGang, count, required)
+    if not isInvolvedGang(attackerGang, defenderGang) then
+        return
+    end
+
     local zone = getZoneConfig(zoneId)
     notify(('Dominacao em %s: %s/%s defensores eliminados.'):format(zone and zone.label or zoneId, count, required))
 end)
@@ -1811,11 +2985,22 @@ RegisterNetEvent('gangdomination:client:attackStarted', function(attack)
     rebuildBlips()
 
     local zone = getZoneConfig(attack.zoneId)
-    notify(('A zona %s esta sob ataque!'):format(zone and zone.label or attack.zoneId))
+    if isInvolvedGang(attack.attacker, attack.defender) then
+        notify(('A zona %s esta sob ataque! Onda 1/%s iniciada.'):format(zone and zone.label or attack.zoneId, Config.RequiredWaves))
+    end
 
     if attack.host == GetPlayerServerId(PlayerId()) then
         spawnWave(attack)
     end
+end)
+
+RegisterNetEvent('gangdomination:client:nextWaveAnnounced', function(attack)
+    if not isInvolvedGang(attack.attacker, attack.defender) then
+        return
+    end
+
+    local zone = getZoneConfig(attack.zoneId)
+    notify(('Ataque em %s: onda %s/%s a caminho.'):format(zone and zone.label or attack.zoneId, attack.wave, Config.RequiredWaves))
 end)
 
 RegisterNetEvent('gangdomination:client:nextWave', function(attack)
@@ -1827,12 +3012,16 @@ RegisterNetEvent('gangdomination:client:hostAssigned', function(attack)
     spawnWave(attack)
 end)
 
-RegisterNetEvent('gangdomination:client:waveProgress', function(zoneId, wave, kills, required)
+RegisterNetEvent('gangdomination:client:waveProgress', function(zoneId, attackerGang, defenderGang, wave, kills, required)
     local zone = getZoneConfig(zoneId)
+    if isInvolvedGang(attackerGang, defenderGang) then
+        notify(('Onda %s em %s: %s/%s inimigos eliminados.'):format(wave, zone and zone.label or zoneId, kills, required))
+    end
     debugLog(('wave progress %s %s/%s'):format(zone and zone.label or zoneId, kills, required))
 end)
 
-RegisterNetEvent('gangdomination:client:attackEnded', function(zoneId, success, gangName, reason)
+RegisterNetEvent('gangdomination:client:attackEnded', function(zoneId, success, gangName, reason, attackerGang, defenderGang)
+    local showEvent = isInvolvedGang(attackerGang or gangName, defenderGang)
     state.attacks[zoneId] = nil
     attackAbandonTimers[zoneId] = nil
     cleanupWaves()
@@ -1841,9 +3030,13 @@ RegisterNetEvent('gangdomination:client:attackEnded', function(zoneId, success, 
     local zone = getZoneConfig(zoneId)
     if success then
         cleanupAmbientZone(zoneId)
-        notify(('%s foi dominada por %s.'):format(zone and zone.label or zoneId, Config.Gangs[gangName].label))
+        if showEvent then
+            notify(('%s foi dominada por %s.'):format(zone and zone.label or zoneId, Config.Gangs[gangName].label))
+        end
     else
-        notify(('Ataque em %s falhou (%s).'):format(zone and zone.label or zoneId, reason or 'falhou'))
+        if showEvent then
+            notify(('Ataque em %s falhou (%s).'):format(zone and zone.label or zoneId, reason or 'falhou'))
+        end
     end
 end)
 
@@ -1865,6 +3058,7 @@ CreateThread(function()
 
     while true do
         Wait(Config.Spawn.ambientTickMs)
+        registerGlobalRecruitTarget()
         for _, zone in ipairs(Config.Zones) do
             spawnAmbientForZone(zone)
         end
@@ -1882,6 +3076,22 @@ CreateThread(function()
     while true do
         Wait(60000)
         TriggerServerEvent('gangdomination:server:requestState')
+    end
+end)
+
+CreateThread(function()
+    local lastReportedZone = false
+
+    while true do
+        Wait(Config.Blips.gangMemberUpdateMs or 1500)
+
+        local zoneId = myGang and currentPlayerZoneId() or nil
+        if zoneId ~= lastReportedZone then
+            lastReportedZone = zoneId
+            TriggerServerEvent('gangdomination:server:memberZone', zoneId)
+        end
+
+        updateGangMemberBlips()
     end
 end)
 
@@ -1917,7 +3127,7 @@ CreateThread(function()
 
         for zoneId, timer in pairs(attackAbandonTimers) do
             local attack = state.attacks and state.attacks[zoneId]
-            if not attack or attack.attacker ~= myGang or now > timer.expiresAt then
+            if not attack or attack.attacker ~= myGang or now > timer.expiresAt or not shouldShowZoneEvent(zoneId, timer.gang or attack.attacker) then
                 attackAbandonTimers[zoneId] = nil
             else
                 wait = 0
@@ -1950,7 +3160,10 @@ CreateThread(function()
         wasDead = isDead
 
         handleGangHostility()
+        protectFriendlyGangNpcs()
         reportDeadPeds()
+        cleanupDeadPedBlips()
+        cleanupDueDeadBodies()
         cleanupPedList(recruitedPeds)
         updateWaveCombat()
     end
@@ -1984,6 +3197,7 @@ AddEventHandler('onResourceStop', function(resource)
     for zoneId in pairs(ambientPeds) do
         cleanupAmbientZone(zoneId)
     end
+    cleanupGangMemberBlips()
     cleanupWaves()
     deleteRecruits()
 end)
