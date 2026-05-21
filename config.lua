@@ -28,6 +28,7 @@ Config.RequiredNpcKills = 4
 Config.RequiredWaves = 4
 Config.AttackTimeoutMinutes = 12
 Config.AttackNoAttackerSeconds = 60
+Config.DeadBodyCleanupMs = 600000
 
 Config.Blips = {
     territoryStyle = 'radius', -- area = GTA SA style rectangle, radius = classic circle
@@ -39,24 +40,27 @@ Config.Blips = {
     attackAlpha = 140,
     enemySprite = 1,
     enemyColor = 1,
-    enemyScale = 0.55
+    enemyScale = 0.55,
+    gangMemberSprite = 1,
+    gangMemberColor = 3,
+    gangMemberScale = 0.68,
+    gangMemberUpdateMs = 1500
 }
 
 Config.Bodyguard = {
     updateTickMs = 1000,
-    enterVehicleDistance = 18.0,
-    vehicleEnterRetryMs = 350,
-    enterVehicleGraceMs = 900,
-    leaveVehicleDelayMs = 0,
-    warpIntoVehicle = false,
+    followRefreshMs = 2500,
     groupSeparationRange = 35.0,
     groupFormation = 0,
     groupSpacing = 2.0,
     teleportDistance = 85.0,
-    clearStuckVehicleTaskMs = 3500,
+    syncWeaponWithOwner = true,
+    syncVehicleWithOwner = true,
+    enterVehicleDistance = 45.0,
+    vehicleRetryMs = 1800,
+    leaveVehicleWhenOwnerExits = true,
+    warpIntoVehicle = false,
     allowLockedVehicles = false,
-    useTgiannHotwire = true,
-    unlockVehicleWhenPlayerHasKey = true,
     weapons = {
         'WEAPON_PISTOL',
         'WEAPON_COMBATPISTOL',
@@ -67,52 +71,6 @@ Config.Bodyguard = {
         'WEAPON_SAWNOFFSHOTGUN'
     }
 }
-
-Config.Bodyguard.canEnterVehicle = function(vehicle)
-    if not DoesEntityExist(vehicle) then
-        return false
-    end
-
-    if Config.Bodyguard.allowLockedVehicles then
-        return true
-    end
-
-    if Config.Bodyguard.useTgiannHotwire and GetResourceState('tgiann-hotwire') == 'started' then
-        local hasKey = false
-        local keyInIgnition = false
-        local plate = GetVehicleNumberPlateText(vehicle)
-
-        local okIgnition, ignitionResult = pcall(function()
-            return exports['tgiann-hotwire']:KeyInIgnition(vehicle)
-        end)
-        keyInIgnition = okIgnition and ignitionResult == true
-
-        local okVehicleKey, vehicleKeyResult = pcall(function()
-            return exports['tgiann-hotwire']:HaveKeyVehicle(vehicle)
-        end)
-        hasKey = okVehicleKey and vehicleKeyResult == true
-
-        if not hasKey and plate and plate ~= '' then
-            local okPlateKey, plateKeyResult = pcall(function()
-                return exports['tgiann-hotwire']:HaveKeyPlate(plate)
-            end)
-            hasKey = okPlateKey and plateKeyResult == true
-        end
-
-        if keyInIgnition or hasKey then
-            if Config.Bodyguard.unlockVehicleWhenPlayerHasKey then
-                pcall(function()
-                    exports['tgiann-hotwire']:ChangeLockStatus(1, vehicle)
-                end)
-            end
-
-            return true
-        end
-    end
-
-    local lockStatus = GetVehicleDoorLockStatus(vehicle)
-    return lockStatus == 0 or lockStatus == 1
-end
 
 Config.CombatAI = {
     repathMs = 5000,
@@ -130,14 +88,26 @@ Config.CombatAI = {
 }
 
 Config.Spawn = {
-    ambientMaxPerZone = 12,
-    ambientSpawnDistance = 130.0,
-    ambientDespawnDistance = 320.0,
-    ambientMinDistanceFromPlayer = 28.0,
-    ambientSpawnAttempts = 18,
+    ambientMinPerZone = 10,
+    ambientMaxPerZone = 28,
+    ambientPedsPer100m = 10,
+    ambientSpawnDistance = 300.0,
+    ambientDespawnDistance = 420.0,
+    ambientMinDistanceFromPlayer = 45.0,
+    ambientSpawnAttempts = 32,
+    ambientSpawnBatch = 6,
+    ambientAvoidVisibleSpawn = true,
+    ambientAllowVisibleFallback = true,
+    ambientVisibleCheckRadius = 9.0,
     maxSpawnHeightDelta = 7.5,
-    minDistanceFromRoad = 4.0,
-    sidewalkSearchRadius = 14.0,
+    minDistanceFromRoad = 0.0,
+    preferSidewalkSpawn = true,
+    useZoneSpawnPoints = true,
+    allowRoadFallback = false,
+    groupMemberSpacing = 2.6,
+    groupMemberMinDistance = 1.45,
+    groupCenterMinDistance = 38.0,
+    sidewalkSearchRadius = 18.0,
     ambientTickMs = 5000,
     hostileRange = 70.0,
     aimRetaliationRange = 55.0,
@@ -146,9 +116,13 @@ Config.Spawn = {
     vehicleHarassmentRange = 10.0,
     civilianRetaliationShotRange = 45.0,
     gunshotScanTickMs = 100,
-    conversationGroupSizes = { 2, 3, 4 },
+    conversationGroupSizes = { 2, 2, 3, 4, 4, 5 },
     conversationGroupSize = 4,
-    conversationGroupChance = 70,
+    conversationGroupChance = 52,
+    sentinelChance = 45,
+    sentinelMinZoneRadius = 0.35,
+    sentinelMaxZoneRadius = 0.92,
+    sentinelWanderRadius = 95.0,
     conversationScenarios = {
         'WORLD_HUMAN_HANG_OUT_STREET',
         'WORLD_HUMAN_SMOKING',
@@ -178,24 +152,63 @@ Config.Appearance = {
     enabled = true,
     skinToneRange = { 0, 11 },
     faceParents = { 0, 1, 2, 3, 4, 5, 8, 10, 12, 13, 16, 18, 20, 21, 22, 24, 25, 26, 31, 33, 34, 35, 36, 37, 42, 43, 44 },
-    maleHair = { 0, 1, 2, 3, 4, 5, 8, 9, 12, 15, 18, 19, 20, 21, 22, 24, 30, 31, 32, 33, 34, 36 },
-    femaleHair = { 0, 1, 2, 3, 4, 7, 9, 11, 12, 15, 18, 21, 22, 27, 31, 33, 34, 37, 38, 39, 40 },
-    hairColors = { 0, 1, 2, 3, 4, 5, 8, 9, 10, 27, 28, 29, 55, 56, 57, 58 },
-    eyeColors = { 0, 1, 2, 3, 4, 5, 8 },
-    beardChance = 65,
+    faceShapeMix = { 0.18, 0.82 },
+    faceSkinMix = { 0.12, 0.88 },
+    faceFeatureRange = { -0.85, 0.85 },
+    strongFeatureChance = 28,
+    maleHair = { 0, 1, 2, 3, 4, 5, 8, 9, 12, 15, 18, 19, 20, 21, 22, 24, 30, 31, 32, 33, 34, 36, 37, 38, 43, 45, 73, 76 },
+    femaleHair = { 0, 1, 2, 3, 4, 7, 9, 11, 12, 15, 18, 21, 22, 27, 31, 33, 34, 37, 38, 39, 40, 45, 48, 52, 53, 59, 76 },
+    hairTextures = { 0, 1, 2 },
+    hairColors = { 0, 1, 2, 3, 4, 5, 8, 9, 10, 11 },
+    naturalHairColors = { 0, 1, 2, 3, 4, 5, 8, 9, 10, 11 },
+    dyedHairChance = 0,
+    eyeColors = { 0, 1, 2, 3, 4, 5, 6, 8 },
+    eyebrowChance = 96,
+    eyebrowStyles = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 17, 19, 21 },
+    beardChance = 72,
     beardStyles = { 0, 1, 2, 3, 5, 6, 7, 10, 11, 16, 18, 20, 21, 22, 24, 28 },
-    blemishChance = 25,
-    ageingChance = 12,
-    complexionChance = 25,
-    makeupChance = 35,
-    lipstickChance = 20
+    chestHairChance = 28,
+    chestHairStyles = { 0, 1, 2, 3, 4, 5, 6, 7, 8 },
+    blemishChance = 32,
+    ageingChance = 18,
+    complexionChance = 38,
+    sunDamageChance = 24,
+    moleChance = 30,
+    bodyBlemishChance = 20,
+    blushChance = 18,
+    makeupChance = 42,
+    lipstickChance = 24,
+    tattooChance = 38,
+    maxTattoos = 3,
+    tattoos = {
+        male = {
+            { collection = 'mpbeach_overlays', overlay = 'MP_Bea_M_Head_000' },
+            { collection = 'mpbeach_overlays', overlay = 'MP_Bea_M_Head_001' },
+            { collection = 'mpbeach_overlays', overlay = 'MP_Bea_M_Head_002' },
+            { collection = 'multiplayer_overlays', overlay = 'FM_Tat_Award_M_000' },
+            { collection = 'multiplayer_overlays', overlay = 'FM_Tat_Award_M_003' },
+            { collection = 'mpbiker_overlays', overlay = 'MP_MP_Biker_Tat_000_M' }
+        },
+        female = {
+            { collection = 'multiplayer_overlays', overlay = 'FM_Tat_Award_F_000' },
+            { collection = 'multiplayer_overlays', overlay = 'FM_Tat_Award_F_003' },
+            { collection = 'mpbiker_overlays', overlay = 'MP_MP_Biker_Tat_000_F' }
+        }
+    }
 }
 
 Config.Waves = {
     delayBetweenWavesMs = 12000,
     spawnDistance = 145.0,
     dismountDistance = 45.0,
+    arrivalRadius = 18.0,
     vehicleCruiseSpeed = 24.0,
+    driveRepathMs = 1600,
+    stuckCheckMs = 2500,
+    stuckDistance = 4.0,
+    stuckFallbackMs = 12000,
+    fallbackRoadDistance = 38.0,
+    footRunDistance = 35.0,
     pedsPerWave = { 4, 5, 6, 8 },
     vehiclesPerWave = { 1, 1, 2, 2 },
     vehicleModels = { 'primo', 'buccaneer', 'manana', 'emperor' },
@@ -247,6 +260,25 @@ Config.ClothingProps = {
     pulseira = 7,
     bracelet = 7
 }
+
+-- Para usar packs de roupa sem misturar pecas, coloque conjuntos completos em:
+-- Config.Gangs.<gang>.outfits.male.variants / female.variants.
+-- Cada variant precisa trazer camisa/calca/jaqueta/sapato/etc do mesmo conjunto.
+-- Exemplo:
+-- variants = {
+--     {
+--         components = {
+--             maos = { drawable = 0, texture = 0 },
+--             calca = { drawable = 123, texture = 0 },
+--             sapato = { drawable = 45, texture = 0 },
+--             camisa = { drawable = 15, texture = 0 },
+--             jaqueta = { drawable = 220, texture = 0 }
+--         },
+--         props = {
+--             chapeu = { drawable = -1, texture = 0 }
+--         }
+--     }
+-- }
 
 local function normalizeGangName(value)
     if type(value) ~= 'string' or value == '' then
@@ -405,46 +437,166 @@ function Config.GetPlayerGang(source)
     return nil
 end
 
+local function getCitizenIdFromQbLike(source, exportName)
+    if GetResourceState(exportName) ~= 'started' then
+        return nil
+    end
+
+    local ok, core = pcall(function()
+        return exports[exportName]:GetCoreObject()
+    end)
+
+    local player = nil
+    if ok and core and core.Functions then
+        player = core.Functions.GetPlayer(source)
+    else
+        local exportOk, exportPlayer = pcall(function()
+            return exports[exportName]:GetPlayer(source)
+        end)
+        if exportOk then
+            player = exportPlayer
+        end
+    end
+
+    local data = player and player.PlayerData
+    return data and (data.citizenid or data.citizenId or data.citizen_id) or nil
+end
+
+local function getCitizenIdFromEsx(source)
+    if GetResourceState('es_extended') ~= 'started' then
+        return nil
+    end
+
+    local ok, esx = pcall(function()
+        return exports.es_extended:getSharedObject()
+    end)
+    if not ok or not esx then
+        return nil
+    end
+
+    local player = esx.GetPlayerFromId(source)
+    if not player then
+        return nil
+    end
+
+    if player.getIdentifier then
+        return player.getIdentifier()
+    end
+
+    return player.identifier
+end
+
+function Config.GetPlayerCitizenId(source)
+    local playerState = Player(source).state
+    local stateCitizenId = playerState.citizenid or playerState.citizenId or playerState.citizen_id
+    if type(stateCitizenId) == 'string' and stateCitizenId ~= '' then
+        return stateCitizenId
+    end
+
+    if Config.Framework == 'auto' or Config.Framework == 'qb' then
+        local citizenId = getCitizenIdFromQbLike(source, 'qb-core')
+        if citizenId then
+            return citizenId
+        end
+    end
+
+    if Config.Framework == 'auto' or Config.Framework == 'qbox' then
+        local citizenId = getCitizenIdFromQbLike(source, 'qbx_core')
+        if citizenId then
+            return citizenId
+        end
+    end
+
+    if Config.Framework == 'auto' or Config.Framework == 'esx' then
+        local citizenId = getCitizenIdFromEsx(source)
+        if citizenId then
+            return citizenId
+        end
+    end
+
+    return GetPlayerIdentifierByType(source, 'license') or GetPlayerIdentifier(source, 0)
+end
+
 Config.Gangs = {
     ballas = {
         label = 'Ballas',
         bossGrade = 4,
         color = 27,
         rgb = { 126, 46, 173 },
-        models = { 'mp_m_freemode_01', 'mp_f_freemode_01' },
+        models = { 'mp_m_freemode_01' },
         blipSprite = 84,
         relationship = 'GD_BALLAS',
         outfits = {
             male = {
-                components = {
-                    mascara = { drawable = 0, texture = 0 },
-                    maos = { drawable = 0, texture = 0 },
-                    calca = { drawable = 5, texture = 6 },
-                    sapato = { drawable = 7, texture = 0 },
-                    camisa = { drawable = 15, texture = 0 },
-                    colete = { drawable = 0, texture = 0 },
-                    adesivo = { drawable = 0, texture = 0 },
-                    jaqueta = { drawable = 14, texture = 6 }
-                },
-                props = {
-                    chapeu = { drawable = 12, texture = 6 },
-                    oculos = { drawable = -1, texture = 0 }
+                variants = {
+                    {
+                        components = {
+                            mascara = { drawable = 0, texture = 0 },
+                            maos = { drawable = 0, texture = 0 },
+                            calca = { drawable = 348, texture = 0 },
+                            sapato = { drawable = 241, texture = 0 },
+                            camisa = { drawable = 286, texture = 0 },
+                            colete = { drawable = 137, texture = 0 },
+                            adesivo = { drawable = 0, texture = 0 },
+                            jaqueta = { drawable = 807, texture = 0 }
+                        },
+                        props = {
+                            chapeu = { drawable = 8, texture = 0 },
+                            oculos = { drawable = -1, texture = 0 }
+                        }
+                    },
+                    {
+                        components = {
+                            mascara = { drawable = 0, texture = 0 },
+                            maos = { drawable = 5, texture = 0 },
+                            calca = { drawable = 347, texture = 1 },
+                            sapato = { drawable = 242, texture = 1 },
+                            camisa = { drawable = 286, texture = 1 },
+                            colete = { drawable = 137, texture = 6 },
+                            adesivo = { drawable = 0, texture = 0 },
+                            jaqueta = { drawable = 804, texture = 1 }
+                        },
+                        props = {
+                            chapeu = { drawable = 8, texture = 0 },
+                            oculos = { drawable = -1, texture = 0 }
+                        }
+                    },
                 }
             },
             female = {
-                components = {
-                    mascara = { drawable = 0, texture = 0 },
-                    maos = { drawable = 14, texture = 0 },
-                    calca = { drawable = 30, texture = 6 },
-                    sapato = { drawable = 3, texture = 0 },
-                    camisa = { drawable = 2, texture = 0 },
-                    colete = { drawable = 0, texture = 0 },
-                    adesivo = { drawable = 0, texture = 0 },
-                    jaqueta = { drawable = 9, texture = 6 }
-                },
-                props = {
-                    chapeu = { drawable = 57, texture = 6 },
-                    oculos = { drawable = -1, texture = 0 }
+                variants = {
+                    {
+                        components = {
+                            mascara = { drawable = 0, texture = 0 },
+                            maos = { drawable = 14, texture = 0 },
+                            calca = { drawable = 30, texture = 6 },
+                            sapato = { drawable = 3, texture = 0 },
+                            camisa = { drawable = 2, texture = 0 },
+                            colete = { drawable = 0, texture = 0 },
+                            adesivo = { drawable = 0, texture = 0 },
+                            jaqueta = { drawable = 9, texture = 6 }
+                        },
+                        props = {
+                            chapeu = { drawable = 57, texture = 6 },
+                            oculos = { drawable = -1, texture = 0 }
+                        }
+                    },
+                    {
+                        components = {
+                            mascara = { drawable = 0, texture = 0 },
+                            maos = { drawable = 14, texture = 0 },
+                            calca = { drawable = 30, texture = 0 },
+                            sapato = { drawable = 3, texture = 0 },
+                            camisa = { drawable = 2, texture = 0 },
+                            colete = { drawable = 0, texture = 0 },
+                            adesivo = { drawable = 0, texture = 0 },
+                            jaqueta = { drawable = 9, texture = 6 }
+                        },
+                        props = {
+                            chapeu = { drawable = 57, texture = 0 },
+                            oculos = { drawable = -1, texture = 0 }
+                        }
+                    }
                 }
             }
         }
@@ -454,40 +606,48 @@ Config.Gangs = {
         bossGrade = 4,
         color = 5,
         rgb = { 235, 184, 35 },
-        models = { 'mp_m_freemode_01', 'mp_f_freemode_01' },
+        models = { 'mp_m_freemode_01' },
         blipSprite = 84,
         relationship = 'GD_VAGOS',
         outfits = {
             male = {
-                components = {
-                    mascara = { drawable = 0, texture = 0 },
-                    maos = { drawable = 0, texture = 0 },
-                    calca = { drawable = 5, texture = 1 },
-                    sapato = { drawable = 7, texture = 0 },
-                    camisa = { drawable = 15, texture = 0 },
-                    colete = { drawable = 0, texture = 0 },
-                    adesivo = { drawable = 0, texture = 0 },
-                    jaqueta = { drawable = 14, texture = 1 }
-                },
-                props = {
-                    chapeu = { drawable = 12, texture = 1 },
-                    oculos = { drawable = -1, texture = 0 }
+                variants = {
+                    {
+                        components = {
+                            mascara = { drawable = 0, texture = 0 },
+                            maos = { drawable = 0, texture = 0 },
+                            calca = { drawable = 348, texture = 0 },
+                            sapato = { drawable = 241, texture = 0 },
+                            camisa = { drawable = 286, texture = 0 },
+                            colete = { drawable = 137, texture = 0 },
+                            adesivo = { drawable = 0, texture = 0 },
+                            jaqueta = { drawable = 807, texture = 0 }
+                        },
+                        props = {
+                            chapeu = { drawable = 8, texture = 0 },
+                            oculos = { drawable = -1, texture = 0 }
+                        }
+                    }
                 }
             },
             female = {
-                components = {
-                    mascara = { drawable = 0, texture = 0 },
-                    maos = { drawable = 14, texture = 0 },
-                    calca = { drawable = 30, texture = 1 },
-                    sapato = { drawable = 3, texture = 0 },
-                    camisa = { drawable = 2, texture = 0 },
-                    colete = { drawable = 0, texture = 0 },
-                    adesivo = { drawable = 0, texture = 0 },
-                    jaqueta = { drawable = 9, texture = 1 }
-                },
-                props = {
-                    chapeu = { drawable = 57, texture = 1 },
-                    oculos = { drawable = -1, texture = 0 }
+                variants = {
+                    {
+                        components = {
+                            mascara = { drawable = 0, texture = 0 },
+                            maos = { drawable = 0, texture = 0 },
+                            calca = { drawable = 348, texture = 0 },
+                            sapato = { drawable = 241, texture = 0 },
+                            camisa = { drawable = 286, texture = 0 },
+                            colete = { drawable = 137, texture = 0 },
+                            adesivo = { drawable = 0, texture = 0 },
+                            jaqueta = { drawable = 807, texture = 0 }
+                        },
+                        props = {
+                            chapeu = { drawable = 8, texture = 0 },
+                            oculos = { drawable = -1, texture = 0 }
+                        }
+                    }
                 }
             }
         }
@@ -497,40 +657,64 @@ Config.Gangs = {
         bossGrade = 4,
         color = 25,
         rgb = { 48, 186, 89 },
-        models = { 'mp_m_freemode_01', 'mp_f_freemode_01' },
+        models = { 'mp_m_freemode_01' },
         blipSprite = 84,
         relationship = 'GD_FAMILIES',
         outfits = {
             male = {
-                components = {
-                    mascara = { drawable = 0, texture = 0 },
-                    maos = { drawable = 0, texture = 0 },
-                    calca = { drawable = 5, texture = 2 },
-                    sapato = { drawable = 7, texture = 0 },
-                    camisa = { drawable = 15, texture = 0 },
-                    colete = { drawable = 0, texture = 0 },
-                    adesivo = { drawable = 0, texture = 0 },
-                    jaqueta = { drawable = 14, texture = 2 }
-                },
-                props = {
-                    chapeu = { drawable = 12, texture = 2 },
-                    oculos = { drawable = -1, texture = 0 }
+                variants = {
+                    {
+                        components = {
+                            mascara = { drawable = 0, texture = 0 },
+                            maos = { drawable = 0, texture = 0 },
+                            calca = { drawable = 348, texture = 4 },
+                            sapato = { drawable = 241, texture = 4 },
+                            camisa = { drawable = 286, texture = 4 },
+                            colete = { drawable = 137, texture = 2 },
+                            adesivo = { drawable = 0, texture = 0 },
+                            jaqueta = { drawable = 807, texture = 4 }
+                        },
+                        props = {
+                            chapeu = { drawable = 8, texture = 0 },
+                            oculos = { drawable = -1, texture = 0 }
+                        }
+                    }
                 }
             },
             female = {
-                components = {
-                    mascara = { drawable = 0, texture = 0 },
-                    maos = { drawable = 14, texture = 0 },
-                    calca = { drawable = 30, texture = 2 },
-                    sapato = { drawable = 3, texture = 0 },
-                    camisa = { drawable = 2, texture = 0 },
-                    colete = { drawable = 0, texture = 0 },
-                    adesivo = { drawable = 0, texture = 0 },
-                    jaqueta = { drawable = 9, texture = 2 }
-                },
-                props = {
-                    chapeu = { drawable = 57, texture = 2 },
-                    oculos = { drawable = -1, texture = 0 }
+                variants = {
+                    {
+                        components = {
+                            mascara = { drawable = 0, texture = 0 },
+                            maos = { drawable = 14, texture = 0 },
+                            calca = { drawable = 30, texture = 2 },
+                            sapato = { drawable = 3, texture = 0 },
+                            camisa = { drawable = 2, texture = 0 },
+                            colete = { drawable = 0, texture = 0 },
+                            adesivo = { drawable = 0, texture = 0 },
+                            jaqueta = { drawable = 9, texture = 2 }
+                        },
+                        props = {
+                            chapeu = { drawable = 57, texture = 2 },
+                            oculos = { drawable = -1, texture = 0 }
+                        }
+                    },
+                    {
+                        components = {
+                            mascara = { drawable = 0, texture = 0 },
+                            maos = { drawable = 14, texture = 0 },
+                            calca = { drawable = 30, texture = 0 },
+                            sapato = { drawable = 3, texture = 0 },
+                            camisa = { drawable = 2, texture = 0 },
+                            colete = { drawable = 0, texture = 0 },
+                            adesivo = { drawable = 0, texture = 0 },
+                            jaqueta = { drawable = 9, texture = 2 }
+                        },
+                        props = {
+                            chapeu = { drawable = 57, texture = 0 },
+                            oculos = { drawable = -1, texture = 0 }
+                        }
+                    }
                 }
             }
         }
